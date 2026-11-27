@@ -19,11 +19,24 @@ Usage:
 Notes:
 - Objects are not safe to create/free concurrently with their own use from another thread
 - Freeing a thread that was neither joined nor detached will block until it finishes
+- A detached thread can be freed at any time; the running thread never touches the object
+- Free a barrier only after every participant has returned from fnd_thr_barrier_wait
 - timeout_ms of 0 in a *_wait_for call polls once and returns immediately
+- Timeouts are capped at ~68 years, so UINT64_MAX can be used as "effectively forever"
+- win32 backend requires Windows 8+ (SYNCHRONIZATION_BARRIER)
+- Linux with -std=c99: include this header first in the IMPL translation unit, or define
+  _POSIX_C_SOURCE=200809L yourself, so the pthread/clock declarations are visible
 */
 
 #ifndef FUNDATIO_THREADS_H
 #define FUNDATIO_THREADS_H
+
+// strict ISO modes hide pthread_rwlock_t, clock_gettime, PTHREAD_MUTEX_RECURSIVE on glibc/musl;
+// only effective if no system header was included before this one in the IMPL translation unit
+#if defined(FUNDATIO_THREADS_IMPL) && defined(__linux__) && defined(__STRICT_ANSI__) \
+    && !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE) && !defined(_GNU_SOURCE)
+    #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -141,9 +154,12 @@ uint32_t fnd_thr_hardware_concurrency(void);
 
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #if defined(_WIN32)
-    #define WIN32_LEAN_AND_MEAN
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
     #include <windows.h>
     #include <process.h>
 #else
@@ -151,7 +167,51 @@ uint32_t fnd_thr_hardware_concurrency(void);
     #include <sched.h>
     #include <time.h>
     #include <unistd.h>
-    #include <limits.h>
+    #include <errno.h>
+#endif
+
+// ===========================
+// Timeouts
+
+#define FUNDATIO_THREADS_MAX_TIMEOUT_SEC 0x7FFFFFFFu // ~68 years, keeps every backend overflow-free
+
+#if defined(_WIN32)
+static DWORD fnd_thr_win32_timeout(uint64_t timeout_ms) {
+    // INFINITE (0xFFFFFFFF) must never come out of a finite timeout, nor may it wrap around
+    return timeout_ms < (uint64_t)INFINITE ? (DWORD)timeout_ms : INFINITE - 1;
+}
+#else
+// condition variables wait on CLOCK_MONOTONIC so timeouts ignore wall-clock changes;
+// macOS has no pthread_condattr_setclock, so it stays on CLOCK_REALTIME
+static int fnd_thr_posix_cond_init(pthread_cond_t* cond) {
+#if defined(__APPLE__)
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) return -1;
+    int result = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (result == 0) result = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return result;
+#endif
+}
+
+static void fnd_thr_posix_deadline(struct timespec* ts, uint64_t timeout_ms) {
+#if defined(__APPLE__)
+    clock_gettime(CLOCK_REALTIME, ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, ts);
+#endif
+    const time_t max_sec = (time_t)(((uint64_t)1 << (sizeof(time_t) * 8 - 1)) - 1);
+
+    uint64_t sec  = timeout_ms / 1000;
+    long     nsec = ts->tv_nsec + (long)((timeout_ms % 1000) * 1000000);
+    if (nsec >= 1000000000) { nsec -= 1000000000; sec += 1; }
+    if (sec > FUNDATIO_THREADS_MAX_TIMEOUT_SEC) sec = FUNDATIO_THREADS_MAX_TIMEOUT_SEC;
+
+    ts->tv_nsec = nsec;
+    ts->tv_sec  = (sec > (uint64_t)(max_sec - ts->tv_sec)) ? max_sec : ts->tv_sec + (time_t)sec;
+}
 #endif
 
 // ===========================
@@ -164,23 +224,41 @@ struct fnd_thr_thread {
 #else
     pthread_t handle;
 #endif
+    int joined_or_detached;
+};
+
+// owned by the new thread, which frees it on start; the exit code travels back through
+// the native thread return value, so the thread never touches fnd_thr_thread
+// (that object may already be freed if it was detached)
+typedef struct fnd_thr_thread_start {
     fnd_thr_entry_point entry_point;
     void*               user_data;
-    int                 exit_code;
-    int                 joined_or_detached;
-};
+} fnd_thr_thread_start;
 
 #if defined(_WIN32)
 static unsigned __stdcall fnd_thr_win32_trampoline(void* param) {
-    fnd_thr_thread* thread = (fnd_thr_thread*)param;
-    thread->exit_code = thread->entry_point(thread->user_data);
-    return (unsigned)thread->exit_code;
+    fnd_thr_thread_start start = *(fnd_thr_thread_start*)param;
+    free(param);
+    return (unsigned)start.entry_point(start.user_data);
 }
 #else
 static void* fnd_thr_posix_trampoline(void* param) {
-    fnd_thr_thread* thread = (fnd_thr_thread*)param;
-    thread->exit_code = thread->entry_point(thread->user_data);
-    return NULL;
+    fnd_thr_thread_start start = *(fnd_thr_thread_start*)param;
+    free(param);
+    return (void*)(intptr_t)start.entry_point(start.user_data);
+}
+
+// some targets (e.g. macOS) reject stack sizes below the minimum or not page-aligned
+static int fnd_thr_posix_set_stack_size(pthread_attr_t* attr, size_t stack_size_bytes) {
+#if defined(PTHREAD_STACK_MIN)
+    if (stack_size_bytes < (size_t)PTHREAD_STACK_MIN) stack_size_bytes = (size_t)PTHREAD_STACK_MIN;
+#endif
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size > 0 && stack_size_bytes <= SIZE_MAX - ((size_t)page_size - 1)) {
+        size_t page = (size_t)page_size;
+        stack_size_bytes = (stack_size_bytes + page - 1) / page * page;
+    }
+    return pthread_attr_setstacksize(attr, stack_size_bytes);
 }
 #endif
 
@@ -188,8 +266,10 @@ fnd_thr_thread* fnd_thr_create_thread(const fnd_thr_thread_create_info* info) {
     fnd_thr_thread* thread = calloc(1, sizeof(fnd_thr_thread));
     if (!thread) return NULL;
 
-    thread->entry_point = info->entry_point;
-    thread->user_data   = info->user_data;
+    fnd_thr_thread_start* start = malloc(sizeof(fnd_thr_thread_start));
+    if (!start) { free(thread); return NULL; }
+    start->entry_point = info->entry_point;
+    start->user_data   = info->user_data;
 
 #if defined(_WIN32)
     unsigned int win32_id = 0;
@@ -197,18 +277,21 @@ fnd_thr_thread* fnd_thr_create_thread(const fnd_thr_thread_create_info* info) {
         NULL,
         (unsigned int)info->stack_size_bytes,
         fnd_thr_win32_trampoline,
-        thread,
+        start,
         0,
         &win32_id
     );
-    thread->id = (uint64_t)win32_id;
     if (!thread->handle) goto _fail;
+    thread->id = (uint64_t)win32_id;
 #else
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    if (info->stack_size_bytes > 0) pthread_attr_setstacksize(&attr, info->stack_size_bytes);
+    if (pthread_attr_init(&attr) != 0) goto _fail;
+    if (info->stack_size_bytes > 0 && fnd_thr_posix_set_stack_size(&attr, info->stack_size_bytes) != 0) {
+        pthread_attr_destroy(&attr);
+        goto _fail;
+    }
 
-    int result = pthread_create(&thread->handle, &attr, fnd_thr_posix_trampoline, thread);
+    int result = pthread_create(&thread->handle, &attr, fnd_thr_posix_trampoline, start);
     pthread_attr_destroy(&attr);
     if (result != 0) goto _fail;
 #endif
@@ -217,6 +300,7 @@ fnd_thr_thread* fnd_thr_create_thread(const fnd_thr_thread_create_info* info) {
 
     return thread;
 _fail:
+    free(start); // only reached when the thread was never started
     free(thread);
     return NULL;
 }
@@ -228,19 +312,27 @@ void fnd_thr_free_thread(fnd_thr_thread* thread) {
 }
 
 int fnd_thr_join_thread(fnd_thr_thread* thread, int* out_exit_code) {
+    if (thread->joined_or_detached) return 1; // joining twice or after detach is UB natively
+
+    int exit_code = 0;
 #if defined(_WIN32)
     if (WaitForSingleObject(thread->handle, INFINITE) != WAIT_OBJECT_0) return 1;
+    DWORD win32_exit_code = 0;
+    if (GetExitCodeThread(thread->handle, &win32_exit_code)) exit_code = (int)win32_exit_code;
     CloseHandle(thread->handle);
     thread->handle = NULL;
 #else
-    if (pthread_join(thread->handle, NULL) != 0) return 1;
+    void* exit_value = NULL;
+    if (pthread_join(thread->handle, &exit_value) != 0) return 1;
+    exit_code = (int)(intptr_t)exit_value;
 #endif
     thread->joined_or_detached = 1;
-    if (out_exit_code) *out_exit_code = thread->exit_code;
+    if (out_exit_code) *out_exit_code = exit_code;
     return 0;
 }
 
 void fnd_thr_detach_thread(fnd_thr_thread* thread) {
+    if (thread->joined_or_detached) return;
 #if defined(_WIN32)
     CloseHandle(thread->handle);
     thread->handle = NULL;
@@ -345,7 +437,7 @@ fnd_thr_cond* fnd_thr_create_cond(void) {
 #if defined(_WIN32)
     InitializeConditionVariable(&cond->handle);
 #else
-    if (pthread_cond_init(&cond->handle, NULL) != 0) { free(cond); return NULL; }
+    if (fnd_thr_posix_cond_init(&cond->handle) != 0) { free(cond); return NULL; }
 #endif
 
     return cond;
@@ -369,13 +461,10 @@ void fnd_thr_cond_wait(fnd_thr_cond* cond, fnd_thr_mutex* mutex) {
 
 int fnd_thr_cond_wait_for(fnd_thr_cond* cond, fnd_thr_mutex* mutex, uint64_t timeout_ms) {
 #if defined(_WIN32)
-    return SleepConditionVariableCS(&cond->handle, &mutex->handle, (DWORD)timeout_ms) ? 0 : 1;
+    return SleepConditionVariableCS(&cond->handle, &mutex->handle, fnd_thr_win32_timeout(timeout_ms)) ? 0 : 1;
 #else
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec  += (time_t)(timeout_ms / 1000);
-    ts.tv_nsec += (long)((timeout_ms % 1000) * 1000000);
-    if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec += 1; }
+    fnd_thr_posix_deadline(&ts, timeout_ms);
 
     return (pthread_cond_timedwait(&cond->handle, &mutex->handle, &ts) == 0) ? 0 : 1;
 #endif
@@ -478,16 +567,20 @@ struct fnd_thr_semaphore {
 };
 
 fnd_thr_semaphore* fnd_thr_create_semaphore(const fnd_thr_semaphore_create_info* info) {
+    if (info->max_count > 0 && info->initial_count > info->max_count) return NULL;
+
     fnd_thr_semaphore* semaphore = calloc(1, sizeof(fnd_thr_semaphore));
     if (!semaphore) return NULL;
 
 #if defined(_WIN32)
-    LONG max_count = info->max_count > 0 ? (LONG)info->max_count : LONG_MAX;
-    semaphore->handle = CreateSemaphoreW(NULL, (LONG)info->initial_count, max_count, NULL);
+    // LONG caps the native ceiling; casting a larger uint32_t would go negative
+    uint32_t max_count = (info->max_count > 0 && info->max_count < (uint32_t)LONG_MAX) ? info->max_count : (uint32_t)LONG_MAX;
+    if (info->initial_count > max_count) goto _fail;
+    semaphore->handle = CreateSemaphoreW(NULL, (LONG)info->initial_count, (LONG)max_count, NULL);
     if (!semaphore->handle) goto _fail;
 #else
     if (pthread_mutex_init(&semaphore->mutex, NULL) != 0) goto _fail;
-    if (pthread_cond_init(&semaphore->cond, NULL) != 0) { pthread_mutex_destroy(&semaphore->mutex); goto _fail; }
+    if (fnd_thr_posix_cond_init(&semaphore->cond) != 0) { pthread_mutex_destroy(&semaphore->mutex); goto _fail; }
     semaphore->count     = info->initial_count;
     semaphore->max_count = info->max_count > 0 ? info->max_count : UINT32_MAX;
 #endif
@@ -522,32 +615,33 @@ void fnd_thr_semaphore_wait(fnd_thr_semaphore* semaphore) {
 
 int fnd_thr_semaphore_wait_for(fnd_thr_semaphore* semaphore, uint64_t timeout_ms) {
 #if defined(_WIN32)
-    return (WaitForSingleObject(semaphore->handle, (DWORD)timeout_ms) == WAIT_OBJECT_0) ? 0 : 1;
+    return (WaitForSingleObject(semaphore->handle, fnd_thr_win32_timeout(timeout_ms)) == WAIT_OBJECT_0) ? 0 : 1;
 #else
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec  += (time_t)(timeout_ms / 1000);
-    ts.tv_nsec += (long)((timeout_ms % 1000) * 1000000);
-    if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec += 1; }
+    fnd_thr_posix_deadline(&ts, timeout_ms);
 
     pthread_mutex_lock(&semaphore->mutex);
-    int timed_out = 0;
-    while (semaphore->count == 0 && !timed_out) {
-        timed_out = (pthread_cond_timedwait(&semaphore->cond, &semaphore->mutex, &ts) != 0);
+    int result = 0;
+    while (semaphore->count == 0 && result == 0) {
+        result = pthread_cond_timedwait(&semaphore->cond, &semaphore->mutex, &ts);
     }
-    if (!timed_out) semaphore->count--;
+    // re-check after a timeout: a signal that raced the timeout must still be consumed,
+    // otherwise its wakeup is lost and other waiters sleep while count > 0
+    int acquired = semaphore->count > 0;
+    if (acquired) semaphore->count--;
     pthread_mutex_unlock(&semaphore->mutex);
-    return timed_out ? 1 : 0;
+    return acquired ? 0 : 1;
 #endif
 }
 
 void fnd_thr_semaphore_signal(fnd_thr_semaphore* semaphore, uint32_t count) {
+    if (count == 0) return;
 #if defined(_WIN32)
     ReleaseSemaphore(semaphore->handle, (LONG)count, NULL);
 #else
     pthread_mutex_lock(&semaphore->mutex);
-    semaphore->count += count;
-    if (semaphore->count > semaphore->max_count) semaphore->count = semaphore->max_count;
+    uint32_t headroom = semaphore->max_count - semaphore->count; // count <= max_count always holds
+    semaphore->count += (count < headroom) ? count : headroom;
     pthread_mutex_unlock(&semaphore->mutex);
     if (count == 1) pthread_cond_signal(&semaphore->cond);
     else             pthread_cond_broadcast(&semaphore->cond);
@@ -556,7 +650,7 @@ void fnd_thr_semaphore_signal(fnd_thr_semaphore* semaphore, uint32_t count) {
 
 // ===========================
 // Barrier
-// win32 uses the native SYNCHRONIZATION_BARRIER; posix uses a sense-reversing
+// win32 uses the native SYNCHRONIZATION_BARRIER; posix uses a generation-counting
 // mutex+cond barrier, since pthread_barrier_t is absent on some posix targets (e.g. macOS)
 
 struct fnd_thr_barrier {
@@ -572,10 +666,13 @@ struct fnd_thr_barrier {
 };
 
 fnd_thr_barrier* fnd_thr_create_barrier(const fnd_thr_barrier_create_info* info) {
+    if (info->participant_count == 0) return NULL; // posix would block forever, win32 rejects it
+
     fnd_thr_barrier* barrier = calloc(1, sizeof(fnd_thr_barrier));
     if (!barrier) return NULL;
 
 #if defined(_WIN32)
+    if (info->participant_count > (uint32_t)LONG_MAX) goto _fail;
     if (!InitializeSynchronizationBarrier(&barrier->handle, (LONG)info->participant_count, -1)) goto _fail;
 #else
     if (pthread_mutex_init(&barrier->mutex, NULL) != 0) goto _fail;
@@ -602,7 +699,9 @@ void fnd_thr_free_barrier(fnd_thr_barrier* barrier) {
 
 int fnd_thr_barrier_wait(fnd_thr_barrier* barrier) {
 #if defined(_WIN32)
-    return EnterSynchronizationBarrier(&barrier->handle, SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE) ? 1 : 0;
+    // no NO_DELETE flag: that flag is only valid for barriers that are never deleted,
+    // and without it DeleteSynchronizationBarrier waits for all threads to leave
+    return EnterSynchronizationBarrier(&barrier->handle, 0) ? 1 : 0;
 #else
     pthread_mutex_lock(&barrier->mutex);
     uint32_t local_generation = barrier->generation;
@@ -629,12 +728,13 @@ int fnd_thr_barrier_wait(fnd_thr_barrier* barrier) {
 
 void fnd_thr_sleep_ms(uint64_t milliseconds) {
 #if defined(_WIN32)
-    Sleep((DWORD)milliseconds);
+    Sleep(fnd_thr_win32_timeout(milliseconds));
 #else
-    struct timespec ts;
-    ts.tv_sec  = (time_t)(milliseconds / 1000);
+    uint64_t sec = milliseconds / 1000;
+    struct timespec ts, remaining;
+    ts.tv_sec  = (time_t)(sec < FUNDATIO_THREADS_MAX_TIMEOUT_SEC ? sec : FUNDATIO_THREADS_MAX_TIMEOUT_SEC);
     ts.tv_nsec = (long)((milliseconds % 1000) * 1000000);
-    nanosleep(&ts, NULL);
+    while (nanosleep(&ts, &remaining) != 0 && errno == EINTR) ts = remaining; // signals cut sleeps short
 #endif
 }
 
@@ -656,9 +756,9 @@ uint64_t fnd_thr_current_thread_id(void) {
 
 uint32_t fnd_thr_hardware_concurrency(void) {
 #if defined(_WIN32)
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    return (uint32_t)info.dwNumberOfProcessors;
+    // GetSystemInfo only counts the calling thread's processor group (max 64)
+    DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return count > 0 ? (uint32_t)count : 1;
 #else
     long count = sysconf(_SC_NPROCESSORS_ONLN);
     return count > 0 ? (uint32_t)count : 1;

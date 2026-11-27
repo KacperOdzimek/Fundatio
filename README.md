@@ -1,10 +1,6 @@
 # Fundatio
 
-**Fundatio** is a minimalistic set of C99 libraries for application development, aiming to provide stable, cross-platform foundation in following areas:
-- Graphics — Fundatio provides an RHI that enables performant cross-platform rendering.
-- Threading - Cross platform threading library included
-- Input - Allows reading input from mouse, keyboard and multiple gamepads
-- And much more in less-emphasized areas.
+**Fundatio** is a minimalistic set of C99 libraries for application development, aiming to provide stable, cross-platform foundation.
 
 # Design Points
 

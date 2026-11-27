@@ -62,29 +62,47 @@ size_t fnd_par_partition_query_size  (fnd_par_partition*);
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <assert.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 // ===========================
 // Constants
 
 #define MAJOR_BINS_COUNT_SKIPPED 3
 #define MINOR_BINS_COUNT_LOG2    3
+#define NODE_CACHE_MAX           64     // Freed partition structs kept for reuse, avoids malloc/free per split/merge
 
 // ===========================
 // Auto Constants
 
+// Major bin i holds sizes [2^(i+SKIPPED), 2^(i+SKIPPED+1)) - msb in [SKIPPED, bits-1]
 #define MAJOR_BINS_COUNT ((sizeof(size_t) * 8) - MAJOR_BINS_COUNT_SKIPPED)
 #define MINOR_BINS_COUNT ((size_t)1 << MINOR_BINS_COUNT_LOG2)
 #define MINIMAL_ALLOC    ((size_t)1 << MAJOR_BINS_COUNT_SKIPPED)
+
+// Minor index is extracted with shift (msb - MINOR_BINS_COUNT_LOG2), it must not go negative
+typedef char fnd_par_check_bin_constants[(MAJOR_BINS_COUNT_SKIPPED >= MINOR_BINS_COUNT_LOG2) ? 1 : -1];
 
 // ===========================
 // Typedefs
 
 // Invariant: Partitions have stable pointers, since are heap alloc
-// Invariant: if next_free != self, then partition is free
+// Invariant: if prev_free != self, then partition is free
 // Invariant: Offset is aligned
+// Invariant: Physical chain is gap-free and sorted - first->phys_offset == 0,
+//            phys_offset + phys_size == next_physical->phys_offset, last ends at memory_bytes
+// Invariant: No two physically adjacent partitions are both free
+// Invariant: Free partitions have phys_size >= MINIMAL_ALLOC
 struct fnd_par_partition {
-    size_t          size;
-    size_t          offset;
+    // Allocated region, as reported by queries
+    size_t              size;
+    size_t              offset;
+    // Physical region owned by this node, used for binning and merging.
+    // Contains allocated region plus align padding / tail slack too small to become free partition.
+    size_t              phys_size;
+    size_t              phys_offset;
     fnd_par_partition*  next_free;
     fnd_par_partition*  prev_free;
     fnd_par_partition*  next_physical;
@@ -92,11 +110,14 @@ struct fnd_par_partition {
 };
 
 struct fnd_par_partitioner {
-    size_t          memory_bytes;
-    size_t          major_bins_free_bitmap;
-    size_t          minor_bins_free_bitmaps[MAJOR_BINS_COUNT];
+    size_t              memory_bytes;
+    size_t              major_bins_free_bitmap;
+    size_t              minor_bins_free_bitmaps[MAJOR_BINS_COUNT];
     fnd_par_partition*  minor_bins_free_partitions[MAJOR_BINS_COUNT][MINOR_BINS_COUNT];
     fnd_par_partition*  physical_first_partition;
+    fnd_par_partition*  physical_last_partition;
+    fnd_par_partition*  node_cache;         // Singly linked through next_free
+    size_t              node_cache_count;
 };
 
 // ===========================
@@ -105,8 +126,16 @@ struct fnd_par_partitioner {
 static inline size_t bit_scan_msb(size_t x) {
 #if defined(__GNUC__) || defined(__clang__)
     return (sizeof(size_t) == 8)
-        ? (63u - (size_t)__builtin_clzll(x))
-        : (31u - (size_t)__builtin_clz((unsigned)x));
+        ? (size_t)(63 - __builtin_clzll((unsigned long long)x))
+        : (size_t)(31 - __builtin_clz((unsigned)x));
+#elif defined(_MSC_VER)
+    unsigned long r;
+  #if defined(_WIN64)
+    _BitScanReverse64(&r, x);
+  #else
+    _BitScanReverse(&r, x);
+  #endif
+    return (size_t)r;
 #else
     size_t r = 0; while (x >>= 1) ++r; return r;
 #endif
@@ -115,20 +144,30 @@ static inline size_t bit_scan_msb(size_t x) {
 static inline size_t bit_scan_lsb(size_t x) {
 #if defined(__GNUC__) || defined(__clang__)
     return (sizeof(size_t) == 8)
-        ? (size_t)__builtin_ctzll(x)
+        ? (size_t)__builtin_ctzll((unsigned long long)x)
         : (size_t)__builtin_ctz((unsigned)x);
+#elif defined(_MSC_VER)
+    unsigned long r;
+  #if defined(_WIN64)
+    _BitScanForward64(&r, x);
+  #else
+    _BitScanForward(&r, x);
+  #endif
+    return (size_t)r;
 #else
     size_t r = 0; while ((x & 1) == 0) {++r; x >>= 1;} return r;
 #endif
 }
 
-static inline char bitmap_get(size_t bitmap, size_t idx) {
-    return (bitmap & ((size_t)1 << idx)) != 0;
-}
-
-static inline void bitmap_set(size_t* bitmap, size_t idx, char val) {
+static inline void bitmap_set(size_t* bitmap, size_t idx, int val) {
     size_t mask = (size_t)1 << idx;
     *bitmap = (val ? (*bitmap | mask) : (*bitmap & (~mask)));
+}
+
+// Bytes needed to move offset up to multiple of align, align >= 1. Cannot overflow.
+static inline size_t align_pad(size_t offset, size_t align) {
+    size_t rem = ((align & (align - 1)) == 0) ? (offset & (align - 1)) : (offset % align);
+    return rem ? align - rem : 0;
 }
 
 // ===========================
@@ -140,54 +179,34 @@ typedef struct locant {
     size_t  minor_bin_index;
 } locant;
 
-// Rounds down the size class, to nearest minor bin, for inserts, size cannot be zero, does not account align!
-static inline locant binmap_down(const fnd_par_partitioner* partitioner, size_t size) {
-    size_t major_bin_idx    = bit_scan_msb(size);
-    size_t log2_subbin_size = (size_t)(major_bin_idx - MINOR_BINS_COUNT_LOG2);
-    size_t sub_bin_idx      = size >> log2_subbin_size;
-
-    size_t adjusted_major_bin_idx = (size_t)(
-        (major_bin_idx - MAJOR_BINS_COUNT_SKIPPED) + (sub_bin_idx >> MINOR_BINS_COUNT_LOG2)
-    );
-    
-    size_t adjusted_minor_bin_idx = sub_bin_idx & (MINOR_BINS_COUNT - 1);
-
-    return (locant){
-        .major_bin_index = adjusted_major_bin_idx,
-        .minor_bin_index = adjusted_minor_bin_idx
-    };
+// Bin holding partition of this size (rounds down), for inserts. size >= MINIMAL_ALLOC
+static inline locant binmap_down(size_t size) {
+    assert(size >= MINIMAL_ALLOC);
+    size_t msb = bit_scan_msb(size);
+    locant loc;
+    loc.major_bin_index = msb - MAJOR_BINS_COUNT_SKIPPED;
+    loc.minor_bin_index = (size >> (msb - MINOR_BINS_COUNT_LOG2)) & (MINOR_BINS_COUNT - 1);
+    return loc;
 }
 
-// Rounds up the size class, to next minor bin, for find queries, size cannot be zero, does not account align!
-static inline locant binmap_up(const fnd_par_partitioner* partitioner, size_t size) {
-    size_t major_bin_idx        = bit_scan_msb(size);
-    size_t log2_subbin_size     = (size_t)(major_bin_idx - MINOR_BINS_COUNT_LOG2);
-    size_t next_subbin_offset   = (((size_t)1) << log2_subbin_size) - 1;
-
-    size_t rounded     = size + next_subbin_offset;
-    size_t sub_bin_idx = rounded >> log2_subbin_size;
-
-    size_t adjusted_major_bin_idx = (size_t)(
-        (major_bin_idx - MAJOR_BINS_COUNT_SKIPPED) + (sub_bin_idx >> MINOR_BINS_COUNT_LOG2)
-    );
-    size_t adjusted_minor_bin_idx = sub_bin_idx & (MINOR_BINS_COUNT - 1);
-    size_t rounded_size           = rounded & ~next_subbin_offset;
-
-    return (locant){
-        .major_bin_index = adjusted_major_bin_idx,
-        .minor_bin_index = adjusted_minor_bin_idx
-    };
-}
-
-size_t align_up(size_t value, size_t alignment) {
-    if (alignment == 0) return value;
-    return ((value + alignment - 1) / alignment) * alignment;
+// First bin whose every partition is >= size (rounds up), for find queries.
+// major_bin_index == MAJOR_BINS_COUNT means there is no such bin.
+static inline locant binmap_up(size_t size) {
+    if (size < MINIMAL_ALLOC) size = MINIMAL_ALLOC;
+    size_t msb  = bit_scan_msb(size);
+    size_t mask = ((size_t)1 << (msb - MINOR_BINS_COUNT_LOG2)) - 1;
+    if (size > SIZE_MAX - mask) {
+        locant none = {MAJOR_BINS_COUNT, 0};
+        return none;
+    }
+    // Rounding up to next bin boundary, then binning down, gives bin with lower bound >= size
+    return binmap_down(size + mask);
 }
 
 // ===========================
 // Partition Operations
 
-static inline int is_partition_free(fnd_par_partition* partition) {
+static inline int is_partition_free(const fnd_par_partition* partition) {
     return partition->prev_free != partition;
 }
 
@@ -201,257 +220,272 @@ static inline void mark_partition_free(fnd_par_partition* partition) {
     partition->next_free = NULL;
 }
 
+// Can free partition hold size bytes at align
+static inline int partition_fits(const fnd_par_partition* partition, size_t size, size_t align) {
+    size_t pad = align_pad(partition->phys_offset, align);
+    return pad <= partition->phys_size && partition->phys_size - pad >= size;
+}
+
+// ===========================
+// Node Storage
+
+static inline fnd_par_partition* node_acquire(fnd_par_partitioner* partitioner) {
+    fnd_par_partition* node = partitioner->node_cache;
+    if (!node) return malloc(sizeof(fnd_par_partition));
+    partitioner->node_cache = node->next_free;
+    partitioner->node_cache_count--;
+    return node;
+}
+
+static inline void node_release(fnd_par_partitioner* partitioner, fnd_par_partition* node) {
+    if (!node) return;
+    if (partitioner->node_cache_count >= NODE_CACHE_MAX) { free(node); return; }
+    node->next_free = partitioner->node_cache;
+    partitioner->node_cache = node;
+    partitioner->node_cache_count++;
+}
+
 // ===========================
 // Partitioner Operations
 
 // Push partitions onto free list - cannot fail
 // Partitions must be physically linked!
 static inline void push_to_free_list(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
-    locant loc = binmap_down(partitioner, partition->size);
+    locant loc = binmap_down(partition->phys_size);
 
     // Make partition new free list head
-    fnd_par_partition* head = partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index];
+    fnd_par_partition** head = &partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index];
     partition->prev_free = NULL;
-    partition->next_free = head;
-    if (head) head->prev_free = partition;
-    partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index] = partition;
+    partition->next_free = *head;
+    if (*head) (*head)->prev_free = partition;
+    *head = partition;
 
     // Mark bins free
     bitmap_set(&partitioner->major_bins_free_bitmap, loc.major_bin_index, 1);
     bitmap_set(&partitioner->minor_bins_free_bitmaps[loc.major_bin_index], loc.minor_bin_index, 1);
 }
 
-// Removes partition from free at locant cannot fail
+// Removes partition from free list - cannot fail
 static inline void remove_from_free_list(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
+    if (partition->next_free) partition->next_free->prev_free = partition->prev_free;
+
     // Not head
     if (partition->prev_free) {
         partition->prev_free->next_free = partition->next_free;
-        if (partition->next_free) {
-            partition->next_free->prev_free = partition->prev_free;
-        }
-        return; // Disappeared from free list
+        return;
     }
 
     // Was head, now the next one is head
-    locant loc = binmap_down(partitioner, partition->size);
+    locant loc = binmap_down(partition->phys_size);
     partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index] = partition->next_free;
 
     // If there was no next, mark free list owning minor bin empty
     if (!partition->next_free) {
-        bitmap_set(&partitioner->minor_bins_free_bitmaps[loc.major_bin_index], loc.minor_bin_index, 0);
-        bitmap_set(&partitioner->major_bins_free_bitmap, loc.major_bin_index, partitioner->minor_bins_free_bitmaps[loc.major_bin_index] != 0);
-    }
-    else {  // Else remove next node connection
-        partition->next_free->prev_free = NULL;
+        size_t* minor_bitmap = &partitioner->minor_bins_free_bitmaps[loc.major_bin_index];
+        bitmap_set(minor_bitmap, loc.minor_bin_index, 0);
+        bitmap_set(&partitioner->major_bins_free_bitmap, loc.major_bin_index, *minor_bitmap != 0);
     }
 }
 
-// Merges neighbour free partitions into this partition
+// Head of first non-empty bin at or above locant, NULL if none - O(1)
+static inline fnd_par_partition* first_free_from(const fnd_par_partitioner* partitioner, locant loc) {
+    if (loc.major_bin_index >= MAJOR_BINS_COUNT) return NULL;
+
+    // Within major bin
+    size_t minor_bins_bitmap = partitioner->minor_bins_free_bitmaps[loc.major_bin_index] & (~(size_t)0 << loc.minor_bin_index);
+    if (minor_bins_bitmap) {
+        return partitioner->minor_bins_free_partitions[loc.major_bin_index][bit_scan_lsb(minor_bins_bitmap)];
+    }
+
+    // Within higher major bins
+    if (loc.major_bin_index + 1 >= MAJOR_BINS_COUNT) return NULL;
+    size_t major_bins_bitmap = partitioner->major_bins_free_bitmap & (~(size_t)0 << (loc.major_bin_index + 1));
+    if (!major_bins_bitmap) return NULL;
+    size_t major = bit_scan_lsb(major_bins_bitmap);
+    return partitioner->minor_bins_free_partitions[major][bit_scan_lsb(partitioner->minor_bins_free_bitmaps[major])];
+}
+
+// Merges neighbour free partitions into this partition, partition itself survives
 // Shall be called before inserting partition to free list
 static inline void merge_neighbour_free(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
     // Try merging previous
-    if (partition->prev_physical && is_partition_free(partition->prev_physical)) {
-        fnd_par_partition* prev = partition->prev_physical;
+    fnd_par_partition* prev = partition->prev_physical;
+    if (prev && is_partition_free(prev)) {
         remove_from_free_list(partitioner, prev);
-        *partition = (fnd_par_partition){
-            .offset         = prev->offset,
-            .size           = prev->size + partition->size,
-            .prev_physical  = prev->prev_physical,
-            .next_physical  = partition->next_physical
-        };
-        
-        // Change forward connection to removed partition
-        if (prev->prev_physical) {
-            prev->prev_physical->next_physical = partition;
-        }
-
-        // Fix partitioner first partition, since it might have changed
-        if (partitioner->physical_first_partition == prev) {
-            partitioner->physical_first_partition = partition;
-        }
-        
-        free(prev);
+        partition->phys_offset   = prev->phys_offset;
+        partition->phys_size    += prev->phys_size;
+        partition->prev_physical = prev->prev_physical;
+        if (prev->prev_physical) prev->prev_physical->next_physical = partition;
+        else                     partitioner->physical_first_partition = partition;
+        node_release(partitioner, prev);
     }
 
     // Try merging next
-    if (partition->next_physical && is_partition_free(partition->next_physical)) {
-        fnd_par_partition* next = partition->next_physical;
+    fnd_par_partition* next = partition->next_physical;
+    if (next && is_partition_free(next)) {
         remove_from_free_list(partitioner, next);
-        *partition = (fnd_par_partition){
-            .offset         = partition->offset,
-            .size           = next->size + partition->size,
-            .prev_physical  = partition->prev_physical,
-            .next_physical  = next->next_physical
-        };
-
-        // Change backward connection to removed partition
-        if (next->next_physical) {
-            next->next_physical->prev_physical = partition;
-        }
-
-        free(next);
+        partition->phys_size    += next->phys_size;
+        partition->next_physical = next->next_physical;
+        if (next->next_physical) next->next_physical->prev_physical = partition;
+        else                     partitioner->physical_last_partition = partition;
+        node_release(partitioner, next);
     }
 }
 
 // Tries to find suitable free partition
 // returns not NULL partition at success
-static inline fnd_par_partition* find_free_partition_for_size(fnd_par_partitioner* partitioner, size_t size, size_t align) {
-    // Try to find suitable bins O(1)
-    // Since we are looking for size + align, found bin can always be trimmed so offset is aligned
-    locant loc = binmap_up(partitioner, size + align);
-    size_t minor_bins_bitmap = partitioner->minor_bins_free_bitmaps[loc.major_bin_index];
-    minor_bins_bitmap &= (~((size_t)0) << loc.minor_bin_index); // mask-out all minor bins to small
-    if (minor_bins_bitmap == 0) goto _find_higher_major;        // no free minor bin inside major bin
-    loc.minor_bin_index = bit_scan_lsb(minor_bins_bitmap);
-    return partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index];
+static inline fnd_par_partition* find_free_partition_for_size(const fnd_par_partitioner* partitioner, size_t size, size_t align) {
+    // 1. O(1) - smallest size class that can hold size, take its head if its offset happens to align.
+    //    Always succeeds for align 1, gives the tightest fit.
+    fnd_par_partition* part = first_free_from(partitioner, binmap_up(size));
+    if (!part) goto _fallback_down_bin; // Nothing >= size above, only size's own bin may still fit
+    if (partition_fits(part, size, align)) return part;
 
-    // Allocation within our major bin bin failed
-    // Try allocation within higher major bin, still O(1),
-    // Keeps searching for size + align
-_find_higher_major: {
-    size_t major_bins_bitmap = partitioner->major_bins_free_bitmap;
-    major_bins_bitmap &= (~((size_t)0) << (loc.major_bin_index + 1));   // Mask-out all bitmap smaller than first found
-    if (major_bins_bitmap == 0) goto _fallback_down_bin;                // No free major row either
-    loc.major_bin_index = bit_scan_lsb(major_bins_bitmap);              // take first greater major bitmap
-    minor_bins_bitmap   = partitioner->minor_bins_free_bitmaps[loc.major_bin_index];
-    loc.minor_bin_index = bit_scan_lsb(minor_bins_bitmap);
-    return partitioner->minor_bins_free_partitions[loc.major_bin_index][loc.minor_bin_index];
-}
-    // There is no partition bigger or equal to size + align
-    // We can still check partitions of size >= than required, if they can be aligned
-    // This is O(free partitions) search
+    // 2. O(1) - any partition >= size + align - 1 fits, whatever its offset
+    if (size <= SIZE_MAX - (align - 1)) {
+        part = first_free_from(partitioner, binmap_up(size + (align - 1)));
+        if (part) return part;
+    }
+
+    // 3. O(free partitions) - check every partition in bins that may hold partitions >= size.
+    //    Bins below binmap_down(size) are too small, bins found empty above are skipped by bitmaps.
 _fallback_down_bin: {
-    for (size_t major = 0; major <= MAJOR_BINS_COUNT; major++) {
-        if (!bitmap_get(partitioner->major_bins_free_bitmap, major)) continue; // Skip entire empty major bin
-        for (size_t minor = 0; minor < MINOR_BINS_COUNT; minor++) {
-            if (!bitmap_get(partitioner->minor_bins_free_bitmaps[major], minor)) continue;  // Skip empty minor bin
-            fnd_par_partition* part = partitioner->minor_bins_free_partitions[major][minor];
-            while (part) {
-                size_t aligned_offset = align_up(part->offset, align);
-                size_t padding = aligned_offset - part->offset;
-                if (part->size < padding || (part->size - padding) < size) {part = part->next_free; continue;}
-                return part;
+    locant lo = binmap_down(size);
+    size_t major_bins_bitmap = partitioner->major_bins_free_bitmap & (~(size_t)0 << lo.major_bin_index);
+    while (major_bins_bitmap) {
+        size_t major = bit_scan_lsb(major_bins_bitmap); major_bins_bitmap &= major_bins_bitmap - 1;
+        size_t minor_bins_bitmap = partitioner->minor_bins_free_bitmaps[major];
+        if (major == lo.major_bin_index) minor_bins_bitmap &= ~(size_t)0 << lo.minor_bin_index;
+        while (minor_bins_bitmap) {
+            size_t minor = bit_scan_lsb(minor_bins_bitmap); minor_bins_bitmap &= minor_bins_bitmap - 1;
+            for (part = partitioner->minor_bins_free_partitions[major][minor]; part; part = part->next_free) {
+                if (partition_fits(part, size, align)) return part;
             }
         }
     }
-
     return NULL; // Truly, there is no way
 }
 }
 
-// Given partition and it required params, trims both align padding and extra space
+// Given free partition (already removed from free list) and its required params, trims align padding
+// and extra space. Trimmed bytes >= MINIMAL_ALLOC become free partitions, smaller ones stay in
+// this partition's physical region, so they come back on free.
 // May only fail if new partitions fail to allocate - then partition is untouched and shall return to free list
 static inline int trim_partition(fnd_par_partitioner* partitioner, fnd_par_partition* partition, size_t size, size_t align) {
-    size_t final_offset = align_up(partition->offset, align);
-
-    // Find trim bytes
-    size_t trim_begin = final_offset - partition->offset;
-    size_t trim_end   = (partition->size - trim_begin) - size;
+    size_t trim_begin   = align_pad(partition->phys_offset, align);
+    size_t final_offset = partition->phys_offset + trim_begin;
+    size_t trim_end     = partition->phys_size - trim_begin - size;
 
     // Allocate partitions
     fnd_par_partition* begin = NULL, *end = NULL;
     if (trim_begin >= MINIMAL_ALLOC) {
-        begin = malloc(sizeof(fnd_par_partition));
+        begin = node_acquire(partitioner);
         if (!begin) return 0;
     }
     if (trim_end >= MINIMAL_ALLOC) {
-        end = malloc(sizeof(fnd_par_partition));
-        if (!end) {free(begin); return 0;}
+        end = node_acquire(partitioner);
+        if (!end) {node_release(partitioner, begin); return 0;}
     }
 
+    // Neighbours of free partition are used, so trimmed partitions need no merging
     // Setup and physically link begin partition
     if (begin) {
-        *begin = (fnd_par_partition){
-            .size           = trim_begin,
-            .offset         = partition->offset,
-            .next_physical  = partition,
-            .prev_physical  = partition->prev_physical
-        };
-        mark_partition_free(begin);
+        begin->phys_offset   = partition->phys_offset;
+        begin->phys_size     = trim_begin;
+        begin->prev_physical = partition->prev_physical;
+        begin->next_physical = partition;
         if (partition->prev_physical) partition->prev_physical->next_physical = begin;
+        else                          partitioner->physical_first_partition   = begin;
+        partition->prev_physical = begin;
+        partition->phys_offset  += trim_begin;
+        partition->phys_size    -= trim_begin;
+        push_to_free_list(partitioner, begin);
     }
 
     // Setup and physically link end partition
     if (end) {
-        *end = (fnd_par_partition){
-            .size           = trim_end,
-            .offset         = final_offset + size,
-            .next_physical  = partition->next_physical,
-            .prev_physical  = partition
-        };
-        mark_partition_free(end);
+        end->phys_offset   = final_offset + size;
+        end->phys_size     = trim_end;
+        end->prev_physical = partition;
+        end->next_physical = partition->next_physical;
         if (partition->next_physical) partition->next_physical->prev_physical = end;
+        else                          partitioner->physical_last_partition    = end;
+        partition->next_physical = end;
+        partition->phys_size    -= trim_end;
+        push_to_free_list(partitioner, end);
     }
 
     // Update partition
-    *partition = (fnd_par_partition){
-        .size           = size,
-        .offset         = final_offset,
-        .next_physical  = end   ? end   : partition->next_physical,
-        .prev_physical  = begin ? begin : partition->prev_physical,
-    };
-
-    // Push free partitions
-    if (begin) push_to_free_list(partitioner, begin);
-    if (end)   push_to_free_list(partitioner, end);
-
-    // Since new partition was emited at front, check if it is not first
-    if (begin && partitioner->physical_first_partition->offset >= begin->offset) {
-        partitioner->physical_first_partition = begin;
-    }
-
-    // Success
+    partition->offset = final_offset;
+    partition->size   = size;
     return 1;
 }
 
 // ===========================
 // Partitioner Creation
 
-fnd_par_partitioner* create_partitioner_brand_new(const fnd_par_partitioner_create_info* info) {
-    fnd_par_partitioner* partitioner = malloc(sizeof(fnd_par_partitioner));
-    fnd_par_partition*   partition   = malloc(sizeof(fnd_par_partition));
+static fnd_par_partitioner* create_partitioner_brand_new(const fnd_par_partitioner_create_info* info) {
+    fnd_par_partitioner* partitioner = calloc(1, sizeof(fnd_par_partitioner));
+    fnd_par_partition*   partition   = calloc(1, sizeof(fnd_par_partition));
 
     if (!partitioner || !partition) {
         free(partitioner); free(partition); return NULL;
     }
 
-    *partition   = (fnd_par_partition)  {.offset = 0, .size = info->memory_bytes}; mark_partition_free(partition);
-    *partitioner = (fnd_par_partitioner){.memory_bytes = info->memory_bytes, .physical_first_partition = partition};
+    partition->phys_offset = 0;
+    partition->phys_size   = info->memory_bytes;
+    mark_partition_free(partition);
+
+    partitioner->memory_bytes             = info->memory_bytes;
+    partitioner->physical_first_partition = partition;
+    partitioner->physical_last_partition  = partition;
     push_to_free_list(partitioner, partition);
 
     return partitioner;
 }
 
-fnd_par_partitioner* create_partitioner_from_old(const fnd_par_partitioner_create_info* info) {
-    if (info->memory_bytes < info->old_partitioner->memory_bytes)  return NULL;
-    if (info->memory_bytes == info->old_partitioner->memory_bytes) return info->old_partitioner;
+static fnd_par_partitioner* create_partitioner_from_old(const fnd_par_partitioner_create_info* info) {
+    fnd_par_partitioner* partitioner = info->old_partitioner;
+    if (info->memory_bytes <  partitioner->memory_bytes) return NULL;
+    if (info->memory_bytes == partitioner->memory_bytes) return partitioner;
 
-    fnd_par_partition* last_part = info->old_partitioner->physical_first_partition;
-    while (last_part->next_physical) last_part = last_part->next_physical;
+    fnd_par_partition* last  = partitioner->physical_last_partition;
+    size_t             extra = info->memory_bytes - partitioner->memory_bytes;
 
-    // Add partition with extra space at the end
-    fnd_par_partition* extra_space = malloc(sizeof(fnd_par_partition));
-    if (!extra_space) return NULL;
-    *extra_space = (fnd_par_partition){
-        .size           = info->memory_bytes - info->old_partitioner->memory_bytes,
-        .offset         = last_part->offset + last_part->size,
-        .prev_physical  = last_part,
-        .next_physical  = NULL
-    };
-    last_part->next_physical = extra_space;
-    fnd_par_partitioner_free_partition(info->old_partitioner, extra_space);
+    if (is_partition_free(last)) {
+        // Extend free last partition
+        remove_from_free_list(partitioner, last);
+        last->phys_size += extra;
+        push_to_free_list(partitioner, last);
+    }
+    else if (extra < MINIMAL_ALLOC) {
+        // Too small to be free partition, becomes slack of used last partition
+        last->phys_size += extra;
+    }
+    else {
+        // Add partition with extra space at the end
+        fnd_par_partition* extra_space = node_acquire(partitioner);
+        if (!extra_space) return NULL;
+        extra_space->phys_offset   = partitioner->memory_bytes;
+        extra_space->phys_size     = extra;
+        extra_space->prev_physical = last;
+        extra_space->next_physical = NULL;
+        last->next_physical = extra_space;
+        partitioner->physical_last_partition = extra_space;
+        push_to_free_list(partitioner, extra_space);
+    }
 
     // Update partitioner info
-    info->old_partitioner->memory_bytes = info->memory_bytes;
+    partitioner->memory_bytes = info->memory_bytes;
 
-    return info->old_partitioner;
+    return partitioner;
 }
 
 // ===========================
 // API
 
 fnd_par_partitioner* fnd_par_create_partitioner(const fnd_par_partitioner_create_info* info) {
-    if (info->memory_bytes < MINIMAL_ALLOC) return NULL;
+    if (!info || info->memory_bytes < MINIMAL_ALLOC) return NULL;
     if (info->old_partitioner) return create_partitioner_from_old(info);
     return create_partitioner_brand_new(info);
 }
@@ -459,31 +493,36 @@ fnd_par_partitioner* fnd_par_create_partitioner(const fnd_par_partitioner_create
 void fnd_par_free_partitioner(fnd_par_partitioner* partitioner) {
     if (!partitioner) return;
     fnd_par_partition* part = partitioner->physical_first_partition;
-    while (part) { 
-        fnd_par_partition* next = part->next_physical; 
+    while (part) {
+        fnd_par_partition* next = part->next_physical;
+        free(part); part = next;
+    }
+    part = partitioner->node_cache;
+    while (part) {
+        fnd_par_partition* next = part->next_free;
         free(part); part = next;
     }
     free(partitioner);
 }
 
 fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* partitioner, size_t required_size, size_t required_align) {
-    if (required_size == 0 || required_size > partitioner->memory_bytes) return NULL; fnd_par_partition* part = NULL;
+    if (!partitioner || required_size == 0 || required_size > partitioner->memory_bytes) return NULL;
+    fnd_par_partition* part = NULL;
 
-    // Apply minimum allocation size
-    if (required_size < MINIMAL_ALLOC) required_size = MINIMAL_ALLOC;
+    // Apply minimum allocation size and alignment
+    if (required_size  < MINIMAL_ALLOC) required_size = MINIMAL_ALLOC;
+    if (required_align == 0)            required_align = 1;
 
-    // Check only first
+    // Only offset 0 can be aligned - check only first
     if (required_align >= partitioner->memory_bytes) {
-        if (!is_partition_free(partitioner->physical_first_partition))   return NULL;
-        if (partitioner->physical_first_partition->size < required_size) return NULL;
-        part = partitioner->physical_first_partition; goto _claim_partition;
+        part = partitioner->physical_first_partition;
+        if (!is_partition_free(part) || part->phys_size < required_size) return NULL;
+    }
+    else {
+        part = find_free_partition_for_size(partitioner, required_size, required_align);
+        if (!part) return NULL; // No suitable free partition
     }
 
-    // Find partition
-    part = find_free_partition_for_size(partitioner, required_size, required_align);
-    if (!part) return NULL; // No suitable free partition
-
-_claim_partition:
     // As is no longer free
     remove_from_free_list(partitioner, part);
 
@@ -500,7 +539,10 @@ _claim_partition:
 }
 
 void fnd_par_partitioner_free_partition(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
-    if (!partition) return;
+    if (!partitioner || !partition) return;
+    assert(!is_partition_free(partition) && "partition double free");
+    if (is_partition_free(partition)) return;
+
     mark_partition_free(partition);
     merge_neighbour_free(partitioner, partition);
     push_to_free_list(partitioner, partition);

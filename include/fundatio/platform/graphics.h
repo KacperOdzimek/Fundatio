@@ -1,3 +1,71 @@
+/*
+----------------------------------------------------------------
+Contents:
+This file implements cross API graphics hardware interface: devices, memory, bindless shader resources,
+command lists, timelines and windows with presentation.
+
+----------------------------------------------------------------
+Code info:
+- fnd_gfx prefix
+- FUNDATIO_GRAPHICS_IMPL macro to build
+- User must pick target graphics API by using of the macros below:
+    - FUNDATIO_GRAPHICS_VULKAN
+- Optional FUNDATIO_GRAPHICS_VALIDATE macro enables API validation layers
+
+----------------------------------------------------------------
+Usage:
+- Create library with fnd_gfx_create_library, pick hardware with fnd_gfx_library_query_hardware_*
+- Create hardware with fnd_gfx_create_hardware, request work groups per command domain and shader resource limits
+- Create resources (staging, buffers, textures, samplers), bind them via fnd_gfx_*_bind to get shader indices
+- Record command lists with fnd_gfx_create_commands, declare resource uses with fnd_gfx_cmd_use_*
+- Submit with fnd_gfx_commands_submit, order work with timelines
+- For windows: fnd_gfx_window_acquire, render image, fnd_gfx_window_present
+
+----------------------------------------------------------------
+Requirements:
+- Vulkan 1.3 hardware with bindless descriptor indexing
+- Support is checked at hardware creation, unsupported hardware yields NULL
+
+----------------------------------------------------------------
+Threading:
+- Different objects may be used from different threads at the same time
+- An object must not be freed while another thread uses it
+- Library and window functions must be called from the main thread
+- Command lists of the same (domain, aindex) must be created, recorded and freed by one thread at a time
+- Submitting, binding and creating resources is thread safe
+
+----------------------------------------------------------------
+Lifetime:
+- An object may be freed only after all GPU work using it has completed
+- A command list must not be pending on the GPU when it is reused as parent or freed
+- Shader indices of a resource are released when the resource is freed
+
+----------------------------------------------------------------
+Synchronization:
+- fnd_gfx_cmd_use_* orders a resource use against earlier and later work submitted to the same (domain, work group)
+- Everything else is ordered by timelines only
+- Timeline waits order all memory accesses, resources need no ownership transfers
+- Staging needs no use declarations
+- Host writes to staging are visible to work submitted afterwards
+- GPU writes to staging are visible to the host once a later timeline signal is reached
+
+----------------------------------------------------------------
+Failure:
+- Create functions return NULL, int functions return 0
+- Bind functions return FND_GFX_INVALID_INDEX
+- Contract violations while recording commands are asserted
+
+----------------------------------------------------------------
+Dependencies:
+- each graphics API have own compilation requirements:
+    - FUNDATIO_GRAPHICS_VULKAN
+        - Vulkan 1.3 headers, no -lvulkan needed (volk loads the driver at runtime)
+        - volk, included from "../../../depedency/volk"
+        - GLFW 3.3 or newer (-lglfw), 3.4 also shares the volk loader with GLFW
+        - fundatio/algorithm/partitioner.h, fundatio/platform/threads.h
+        - Linux: -ldl
+        - FUNDATIO_GRAPHICS_VALIDATE: VK_LAYER_KHRONOS_validation installed (Vulkan SDK)
+*/
 
 #ifndef FUNDATIO_GRAPHICS_H
 #define FUNDATIO_GRAPHICS_H
@@ -8,14 +76,15 @@
 #include <stdint.h>
 
 // ===========================
-// Enumerations
+// Limits
 
-typedef enum fnd_gfx_memory_access {
-    fnd_gfx_memory_access_rendering_internal,       // resource can be used by gpu processes only
-    fnd_gfx_memory_access_staging_read,             // resource can also be copied to staging buffer
-    fnd_gfx_memory_access_staging_write,            // resource can also be written from staging buffer
-    fnd_gfx_memory_access_staging_read_and_write    // resource can also be copied and written with staging buffer
-} fnd_gfx_memory_access;
+#define FND_GFX_INVALID_INDEX           UINT32_MAX
+#define FND_GFX_MAX_SUBMIT_ITEMS        16      // max lists, waits and signals per submit / present
+#define FND_GFX_MAX_COLOR_ATTACHMENTS   8       // also limited by hardware (at least 4)
+#define FND_GFX_MAX_CONSTANTS_BYTES     128     // constants range shared by all shader stages
+
+// ===========================
+// Enumerations
 
 typedef enum fnd_gfx_command_domain {
     fnd_gfx_command_domain_transfer,    // transfer commands
@@ -33,6 +102,18 @@ typedef enum fnd_gfx_resource_type {
     fnd_gfx_resource_type_count
 } fnd_gfx_resource_type;
 
+// How a resource is accessed, see fnd_gfx_cmd_use_*
+typedef enum fnd_gfx_use {
+    fnd_gfx_use_none,                       // nothing earlier to order against (first use, or ordered by a timeline), contents are discarded
+    fnd_gfx_use_copy_source,
+    fnd_gfx_use_copy_target,
+    fnd_gfx_use_shader_read,                // uniform / storage buffer reads, sampled textures
+    fnd_gfx_use_shader_read_write,          // storage buffers and storage textures
+    fnd_gfx_use_color_attachment,
+    fnd_gfx_use_depth_stencil_attachment,
+    fnd_gfx_use_present                     // window images only
+} fnd_gfx_use;
+
 // ===========================
 // Utility Structs
 
@@ -40,58 +121,49 @@ typedef struct fnd_gfx_color {
     float r, g, b, a;
 } fnd_gfx_color;
 
-typedef struct fnd_gfx_uv_2d {
-    float min_x, min_y;
-    float max_x, max_y;
-} fnd_gfx_uv_2d;
-
 // ===========================
 // Library
+// Only one library may exist at a time
 
 typedef struct fnd_gfx_library_create_info {
+    int enable_windowing;   // required by hardware with windowing
 } fnd_gfx_library_create_info;
 
 typedef struct fnd_gfx_library fnd_gfx_library;
-fnd_gfx_library* fnd_gfx_create_library(const fnd_gfx_library_create_info*);
+fnd_gfx_library* fnd_gfx_create_library(const fnd_gfx_library_create_info* info);
 void fnd_gfx_free_library(fnd_gfx_library*);
 
 // detected devices count
-uint32_t fnd_gfx_library_query_hardware_count(fnd_gfx_library*);
+uint32_t    fnd_gfx_library_query_hardware_count(fnd_gfx_library*);
 
-// name must be freed
-char*    fnd_gfx_library_query_hardware_name(fnd_gfx_library*, uint32_t index); 
+// name owned by library, NULL for invalid index
+const char* fnd_gfx_library_query_hardware_name(fnd_gfx_library*, uint32_t index);
 
-// whether this rhi support this hardware
-int      fnd_gfx_library_query_hardware_supported(fnd_gfx_library*, uint32_t index);  
+// whether hardware meets the requirements of this library
+int         fnd_gfx_library_query_hardware_supported(fnd_gfx_library*, uint32_t index);
 
-// whether can create and render to windows      
-int      fnd_gfx_library_query_hardware_windowing_support(fnd_gfx_library*, uint32_t index);
+// whether hardware can present to windows
+int         fnd_gfx_library_query_hardware_windowing_support(fnd_gfx_library*, uint32_t index);
 
-// how many will truly work simultaneously
-uint8_t  fnd_gfx_library_query_hardware_concurrent_work_groups(fnd_gfx_library*, uint32_t index, fnd_gfx_command_domain domain);
+// how many work groups of domain truly work simultaneously
+uint8_t     fnd_gfx_library_query_hardware_concurrent_work_groups(fnd_gfx_library*, uint32_t index, fnd_gfx_command_domain domain);
 
 // ===========================
 // Hardware
 
-typedef enum fnd_gfx_hardware_type {
-    fnd_gfx_hardware_type_dont_mind = 0,
-    fnd_gfx_hardware_type_discrete,
-    fnd_gfx_hardware_type_integrated,
-} fnd_gfx_hardware_type;
-
 typedef struct fnd_gfx_hardware_create_info {
-    uint32_t    hardware_index;                                     // library detected hardware index
-    int         enable_windowing;                                   // enable windowing on this hardware
-    uint8_t     work_groups_per_domain[fnd_gfx_command_domain_count];   // created abstract work groups per command domain
-    uint32_t    shader_resources_limit[fnd_gfx_resource_type_count];    // maximum objects of type accessed by shader
+    uint32_t    hardware_index;                                         // library detected hardware index
+    int         enable_windowing;                                       // enable windowing on this hardware
+    uint8_t     work_groups_per_domain[fnd_gfx_command_domain_count];   // 0 disables the domain
+    uint32_t    shader_resources_limit[fnd_gfx_resource_type_count];    // maximum objects of type accessed by shaders
 } fnd_gfx_hardware_create_info;
 
 typedef struct fnd_gfx_hardware fnd_gfx_hardware;
 fnd_gfx_hardware* fnd_gfx_create_hardware(fnd_gfx_library*, const fnd_gfx_hardware_create_info* info);
 void fnd_gfx_free_hardware(fnd_gfx_hardware*);
 
-// Wait till all hardware have no work at all
-void fnd_gfx_hardware_wait_idle(fnd_gfx_hardware*);
+// Wait till hardware has no work at all
+int fnd_gfx_hardware_wait_idle(fnd_gfx_hardware*);
 
 // ===========================
 // Timeline
@@ -104,68 +176,71 @@ typedef struct fnd_gfx_timeline fnd_gfx_timeline;
 fnd_gfx_timeline* fnd_gfx_create_timeline(fnd_gfx_hardware*, const fnd_gfx_timeline_create_info* info);
 void fnd_gfx_free_timeline(fnd_gfx_timeline*);
 
-void     fnd_gfx_timeline_signal     (fnd_gfx_timeline*, uint64_t value);   // Set timeline value from CPU
-void     fnd_gfx_timeline_wait       (fnd_gfx_timeline*, uint64_t value);   // CPU wait until completed value >= value
-int      fnd_gfx_timeline_is_after   (fnd_gfx_timeline*, uint64_t value);   // Optional non-blocking check
-uint64_t fnd_gfx_timeline_get_value  (fnd_gfx_timeline*);                   // Query highest completed value
+int fnd_gfx_timeline_signal     (fnd_gfx_timeline*, uint64_t value);    // set value from CPU
+int fnd_gfx_timeline_wait       (fnd_gfx_timeline*, uint64_t value);    // CPU wait until value is reached
+int fnd_gfx_timeline_query_value(fnd_gfx_timeline*, uint64_t* value);   // highest reached value
 
 // ===========================
 // Command List
 
-typedef void (*fnd_gfx_commands_recorder_func)(void* params);
 typedef struct fnd_gfx_commands fnd_gfx_commands;
+typedef void (*fnd_gfx_commands_recorder_func)(fnd_gfx_commands* commands, void* params);
 
 typedef struct fnd_gfx_commands_create_info {
-    fnd_gfx_command_domain          domain; // allowed command types for this command list
-    uint8_t                         aindex; // selects allocator; create/free on the same (domain, aindex) must be externally synchronized
-    fnd_gfx_commands*               parent; // previous version of list, from same group, consumed here to save resources (do not free later)
-    fnd_gfx_commands_recorder_func  record; // recorder callback function pointer
-    void*                           params; // recorder callback parameters pointer
+    fnd_gfx_command_domain          domain; // allowed command types, domain must have work groups
+    uint8_t                         aindex; // selects allocator, see threading contract
+    fnd_gfx_commands*               parent; // previous list of same (domain, aindex) to reuse, always consumed
+    fnd_gfx_commands_recorder_func  record; // recorder callback
+    void*                           params; // recorder callback parameters
 } fnd_gfx_commands_create_info;
 
 fnd_gfx_commands* fnd_gfx_create_commands(fnd_gfx_hardware*, const fnd_gfx_commands_create_info* info);
 void fnd_gfx_free_commands(fnd_gfx_commands*);
 
 typedef struct fnd_gfx_submit_info {
-    uint8_t          domain_work_group;   // target work group
+    uint8_t                     work_group;     // target work group of lists domain
 
-    uint32_t         wait_count;
-    fnd_gfx_timeline**   wait_timelines;
-    uint64_t*        wait_values;
+    uint32_t                    wait_count;
+    fnd_gfx_timeline* const*    wait_timelines;
+    const uint64_t*             wait_values;
 
-    uint32_t         signal_count;
-    fnd_gfx_timeline**   signal_timelines;
-    uint64_t*        signal_values;
+    uint32_t                    signal_count;
+    fnd_gfx_timeline* const*    signal_timelines;
+    const uint64_t*             signal_values;
 } fnd_gfx_submit_info;
 
-void fnd_gfx_commands_submit(uint32_t count, fnd_gfx_commands** lists, const fnd_gfx_submit_info* info);
+// lists must share hardware and domain
+int fnd_gfx_commands_submit(uint32_t count, fnd_gfx_commands* const* lists, const fnd_gfx_submit_info* info);
 
 // ==========================
 // Staging
+// Host visible memory, only used by copy commands
 
 typedef struct fnd_gfx_staging_create_info {
     uint64_t bytes;
 } fnd_gfx_staging_create_info;
 
 typedef struct fnd_gfx_staging fnd_gfx_staging;
-fnd_gfx_staging* fnd_gfx_create_staging(fnd_gfx_hardware*, const fnd_gfx_staging_create_info*);
+fnd_gfx_staging* fnd_gfx_create_staging(fnd_gfx_hardware*, const fnd_gfx_staging_create_info* info);
 void fnd_gfx_free_staging(fnd_gfx_staging*);
 
-void* fnd_gfx_staging_map(fnd_gfx_staging*, uint64_t region_offset, uint64_t region_size);
-void fnd_gfx_staging_unmap(fnd_gfx_staging*);
+// host coherent memory, valid until staging is freed
+void* fnd_gfx_staging_query_pointer(fnd_gfx_staging*);
 
 // ===========================
 // Buffer
 
-typedef enum fnd_gfx_buffer_usage {
-    fnd_gfx_buffer_usage_uniform,
-    fnd_gfx_buffer_usage_storage
-} fnd_gfx_buffer_usage;
+typedef enum fnd_gfx_buffer_usage_bits {
+    fnd_gfx_buffer_usage_uniform        = 1 << 0,
+    fnd_gfx_buffer_usage_storage        = 1 << 1,
+    fnd_gfx_buffer_usage_copy_source    = 1 << 2,
+    fnd_gfx_buffer_usage_copy_target    = 1 << 3,
+} fnd_gfx_buffer_usage_bits;
+typedef uint32_t fnd_gfx_buffer_usage;
 
 typedef struct fnd_gfx_buffer_create_info {
-    uint64_t            bytes;
+    uint64_t                bytes;
     fnd_gfx_buffer_usage    usage;
-    fnd_gfx_memory_access   access;
 } fnd_gfx_buffer_create_info;
 
 typedef struct fnd_gfx_buffer fnd_gfx_buffer;
@@ -174,21 +249,27 @@ void fnd_gfx_free_buffer(fnd_gfx_buffer*);
 
 uint64_t fnd_gfx_buffer_query_bytes(fnd_gfx_buffer*);
 
+// shader index, type is uniform_buffer or storage_buffer and must match usage
+uint32_t fnd_gfx_buffer_bind(fnd_gfx_buffer*, fnd_gfx_resource_type type);
+
 // ==========================
 // Texture
 
-typedef enum fnd_gfx_texture_usage {
-    fnd_gfx_texture_usage_sampled,
-    fnd_gfx_texture_usage_storage,
-    fnd_gfx_texture_usage_color_attachment,
-    fnd_gfx_texture_usage_depth_stencil_attachment,
-} fnd_gfx_texture_usage;
+typedef enum fnd_gfx_texture_usage_bits {
+    fnd_gfx_texture_usage_sampled                   = 1 << 0,
+    fnd_gfx_texture_usage_storage                   = 1 << 1,
+    fnd_gfx_texture_usage_color_attachment          = 1 << 2,
+    fnd_gfx_texture_usage_depth_stencil_attachment  = 1 << 3,
+    fnd_gfx_texture_usage_copy_source               = 1 << 4,
+    fnd_gfx_texture_usage_copy_target               = 1 << 5,
+} fnd_gfx_texture_usage_bits;
+typedef uint32_t fnd_gfx_texture_usage;
 
 typedef enum fnd_gfx_texture_type {
     fnd_gfx_texture_type_1d,
     fnd_gfx_texture_type_2d,
     fnd_gfx_texture_type_3d,
-    fnd_gfx_texture_type_cubemap,
+    fnd_gfx_texture_type_cubemap,   // array_length multiple of 6
 } fnd_gfx_texture_type;
 
 typedef enum fnd_gfx_texture_format {
@@ -228,19 +309,20 @@ typedef struct fnd_gfx_texture_create_info {
     fnd_gfx_texture_type        type;
     fnd_gfx_texture_usage       usage;
     fnd_gfx_texture_format      format;
-    fnd_gfx_texture_dimensions  dimensions;
-    uint32_t                    array_length;
-    uint32_t                    sample_count;
-    uint32_t                    mipmap_layers;
-    fnd_gfx_memory_access       memory_access;
+    fnd_gfx_texture_dimensions  dimensions;     // unused dimensions are 1
+    uint32_t                    array_length;   // at least 1
+    uint32_t                    mip_levels;     // at least 1
 } fnd_gfx_texture_create_info;
 
 typedef struct fnd_gfx_texture fnd_gfx_texture;
 fnd_gfx_texture* fnd_gfx_create_texture(fnd_gfx_hardware*, const fnd_gfx_texture_create_info* info);
-void fnd_gfx_free_texture(fnd_gfx_texture* texture);
+void fnd_gfx_free_texture(fnd_gfx_texture*);
 
 fnd_gfx_texture_dimensions fnd_gfx_texture_query_dimensions(fnd_gfx_texture*);
 fnd_gfx_texture_format     fnd_gfx_texture_query_format(fnd_gfx_texture*);
+
+// shader index, type is sampled_texture or storage_texture and must match usage
+uint32_t fnd_gfx_texture_bind(fnd_gfx_texture*, fnd_gfx_resource_type type);
 
 // ==========================
 // Sampler
@@ -254,7 +336,7 @@ typedef enum fnd_gfx_sampler_wrapping {
     fnd_gfx_sampler_wrapping_repeat,
     fnd_gfx_sampler_wrapping_repeat_mirrored,
     fnd_gfx_sampler_wrapping_repeat_clamp_coordinates,
-    fnd_gfx_sampler_wrapping_repeat_clamp_texture
+    fnd_gfx_sampler_wrapping_repeat_clamp_texture       // opaque black outside
 } fnd_gfx_sampler_wrapping;
 
 typedef struct fnd_gfx_sampler_create_info {
@@ -275,40 +357,29 @@ typedef struct fnd_gfx_sampler fnd_gfx_sampler;
 fnd_gfx_sampler* fnd_gfx_create_sampler(fnd_gfx_hardware*, const fnd_gfx_sampler_create_info* info);
 void fnd_gfx_free_sampler(fnd_gfx_sampler*);
 
+uint32_t fnd_gfx_sampler_bind(fnd_gfx_sampler*);
+
 // ===========================
 // Shader
 
 typedef enum fnd_gfx_shader_stage {
     fnd_gfx_shader_stage_vertex,
-    fnd_gfx_shader_stage_geometry,
     fnd_gfx_shader_stage_pixel,
     fnd_gfx_shader_stage_count
 } fnd_gfx_shader_stage;
 
 typedef struct fnd_gfx_shader_create_info {
-    const char* source_code;
-    uint32_t    source_size;
+    const uint32_t* code;   // SPIR-V, entry point "main"
+    uint32_t        bytes;
 } fnd_gfx_shader_create_info;
 
 typedef struct fnd_gfx_shader fnd_gfx_shader;
 fnd_gfx_shader* fnd_gfx_create_shader(fnd_gfx_hardware*, const fnd_gfx_shader_create_info* info);
-void fnd_gfx_free_shader(fnd_gfx_shader* shader);
-
-// Returns handle user can use to access resource in shader
-// success value will be and'ed with 1 in case of success and 0 zero otherwise
-uint32_t fnd_gfx_shader_resource_bind(fnd_gfx_hardware* hardware, fnd_gfx_resource_type type, void* resource, int* success);
+void fnd_gfx_free_shader(fnd_gfx_shader*);
 
 // ===========================
 // Graphics Pipeline
-
-// Shader Stages
-
-typedef struct fnd_gfx_pipeline_shader_stages {
-    fnd_gfx_shader* shaders  [fnd_gfx_shader_stage_count];  // shader per stage
-    uint32_t        constants[fnd_gfx_shader_stage_count];  // size of constants range per stage
-} fnd_gfx_pipeline_shader_stages;
-
-// Attachments
+// Vertices are pulled by shaders, viewport and scissors are set by commands
 
 typedef enum fnd_gfx_load_op {
     fnd_gfx_load_op_load,       // keep previous contents
@@ -322,12 +393,10 @@ typedef enum fnd_gfx_store_op {
 } fnd_gfx_store_op;
 
 typedef struct fnd_gfx_pipeline_attachment_state {
-    uint32_t                    color_attachments_count;
-    fnd_gfx_texture_format*     color_attachments_formats;
-    fnd_gfx_texture_format*     depth_stencil_format;   // nullable
+    uint32_t                        color_attachments_count;
+    const fnd_gfx_texture_format*   color_attachments_formats;
+    fnd_gfx_texture_format          depth_stencil_format;       // undefined for none
 } fnd_gfx_pipeline_attachment_state;
-
-// Input Assembly
 
 typedef enum fnd_gfx_primitive_topology {
     fnd_gfx_primitive_topology_point_list,
@@ -338,10 +407,8 @@ typedef enum fnd_gfx_primitive_topology {
 } fnd_gfx_primitive_topology;
 
 typedef struct fnd_gfx_pipeline_input_assembler_state {
-    fnd_gfx_primitive_topology topology;   
+    fnd_gfx_primitive_topology topology;
 } fnd_gfx_pipeline_input_assembler_state;
-
-// Rasterizer
 
 typedef enum fnd_gfx_cull_mode {
     fnd_gfx_cull_mode_none,
@@ -352,17 +419,14 @@ typedef enum fnd_gfx_cull_mode {
 
 typedef enum fnd_gfx_fill_mode {
     fnd_gfx_fill_mode_solid,
-    fnd_gfx_fill_mode_wireframe
+    fnd_gfx_fill_mode_wireframe     // optional hardware feature
 } fnd_gfx_fill_mode;
 
 typedef struct fnd_gfx_pipeline_rasterizer_state {
-    fnd_gfx_cull_mode       cull_mode;
-    fnd_gfx_fill_mode       fill_mode;
-    int                 depth_clamp_enable;
-    int                 scissor_enable;
+    fnd_gfx_cull_mode   cull_mode;      // front face is counter clockwise
+    fnd_gfx_fill_mode   fill_mode;
+    int                 depth_clamp_enable;     // optional hardware feature
 } fnd_gfx_pipeline_rasterizer_state;
-
-// Blending
 
 typedef enum fnd_gfx_blend_op {
     fnd_gfx_blend_op_add = 0,
@@ -388,30 +452,39 @@ typedef enum fnd_gfx_blend_factor {
     fnd_gfx_blend_factor_dst_alpha,
     fnd_gfx_blend_factor_one_minus_dst_alpha,
 
-    fnd_gfx_blend_factor_constant_color,
-    fnd_gfx_blend_factor_one_minus_constant_color,
-
-    fnd_gfx_blend_factor_constant_alpha,
-    fnd_gfx_blend_factor_one_minus_constant_alpha,
-
     fnd_gfx_blend_factor_src_alpha_saturate
 } fnd_gfx_blend_factor;
 
+// applied to all color attachments
 typedef struct fnd_gfx_pipeline_blend_state {
     int                     blend_enable;
-    fnd_gfx_blend_op            blend_op;
-    fnd_gfx_blend_factor        src_factor;
-    fnd_gfx_blend_factor        dst_factor;
-} fnd_gfx_pipeline_blend_state; 
+    fnd_gfx_blend_op        blend_op;
+    fnd_gfx_blend_factor    src_factor;
+    fnd_gfx_blend_factor    dst_factor;
+    fnd_gfx_blend_op        alpha_blend_op;
+    fnd_gfx_blend_factor    alpha_src_factor;
+    fnd_gfx_blend_factor    alpha_dst_factor;
+} fnd_gfx_pipeline_blend_state;
+
+typedef enum fnd_gfx_compare_op {
+    fnd_gfx_compare_op_less = 0,
+    fnd_gfx_compare_op_less_or_equal,
+    fnd_gfx_compare_op_greater,
+    fnd_gfx_compare_op_greater_or_equal,
+    fnd_gfx_compare_op_equal,
+    fnd_gfx_compare_op_not_equal,
+    fnd_gfx_compare_op_never,
+    fnd_gfx_compare_op_always
+} fnd_gfx_compare_op;
 
 typedef struct fnd_gfx_pipeline_depth_stencil_state {
-    int depth_test_enable;
-    int depth_write_enable;
-    int stencil_test_enable;
+    int                 depth_test_enable;
+    int                 depth_write_enable;
+    fnd_gfx_compare_op  depth_compare_op;
 } fnd_gfx_pipeline_depth_stencil_state;
 
 typedef struct fnd_gfx_pipeline_create_info {
-    fnd_gfx_pipeline_shader_stages          shader_stages;
+    fnd_gfx_shader*                         shaders[fnd_gfx_shader_stage_count];   // vertex required
     fnd_gfx_pipeline_attachment_state       attachment_state;
     fnd_gfx_pipeline_input_assembler_state  input_assembler_state;
     fnd_gfx_pipeline_rasterizer_state       rasterizer_state;
@@ -421,141 +494,158 @@ typedef struct fnd_gfx_pipeline_create_info {
 
 typedef struct fnd_gfx_pipeline fnd_gfx_pipeline;
 fnd_gfx_pipeline* fnd_gfx_create_pipeline(fnd_gfx_hardware*, const fnd_gfx_pipeline_create_info* info);
-void fnd_gfx_free_pipeline(fnd_gfx_pipeline* pipeline);
+void fnd_gfx_free_pipeline(fnd_gfx_pipeline*);
 
 // ===========================
 // Window
 
 typedef struct fnd_gfx_window_create_info {
-    const char* title;          // Desired window title
-    uint32_t    width;          // Desired window width
-    uint32_t    height;         // Desired window height
-    uint32_t    attachments;    // Desired color attachments
+    const char* title;          // desired window title
+    uint32_t    width;          // desired window width
+    uint32_t    height;         // desired window height
+    uint32_t    image_count;    // desired swapchain images
 } fnd_gfx_window_create_info;
 
 typedef struct fnd_gfx_window fnd_gfx_window;
-fnd_gfx_window* fnd_gfx_create_window(fnd_gfx_hardware*, const fnd_gfx_window_create_info*);
+fnd_gfx_window* fnd_gfx_create_window(fnd_gfx_hardware*, const fnd_gfx_window_create_info* info);
 void fnd_gfx_free_window(fnd_gfx_window*);
 
 int  fnd_gfx_window_query_shall_close(fnd_gfx_window*);
-void fnd_gfx_window_query_is_focused(fnd_gfx_window*, int* is);
-void fnd_gfx_window_query_cursor_pos(fnd_gfx_window*, int* xpos, int* ypos);
-void fnd_gfx_window_query_input(fnd_gfx_window*, int* left_pressed, int* right_pressed, float* scroll);
+int  fnd_gfx_window_query_is_focused (fnd_gfx_window*);
+void fnd_gfx_window_query_cursor_pos (fnd_gfx_window*, int* xpos, int* ypos);
+void fnd_gfx_window_query_input      (fnd_gfx_window*, int* left_pressed, int* right_pressed, float* scroll);
+void fnd_gfx_window_query_size       (fnd_gfx_window*, uint32_t* width, uint32_t* height);    // swapchain size, 0 when minimized
 
-void fnd_gfx_window_query_size    (fnd_gfx_window*, uint32_t* width, uint32_t* height);
+// Polls input and acquires an image, signal_timeline reaches signal_value once the image can be rendered.
+// Use a timeline signaled only by acquires: acquires may complete before earlier rendering does.
+// Returns 0 when no image is available this frame (minimized, swapchain rebuilt, failure); returns at once, so sleep before retrying.
+// Acquired image starts in fnd_gfx_use_none and must be in fnd_gfx_use_present when presented.
+int fnd_gfx_window_acquire(fnd_gfx_window*, fnd_gfx_timeline* signal_timeline, uint64_t signal_value, uint32_t* out_index);
 
-// non-zero at success
-int fnd_gfx_window_acquire (
-    fnd_gfx_window*     window, 
-    fnd_gfx_timeline*   can_render_timeline, 
-    uint64_t            can_render_signal, 
-    uint32_t*           out_index
-);
+typedef struct fnd_gfx_present_info {
+    uint32_t                    image_index;
+    uint32_t                    wait_count;
+    fnd_gfx_timeline* const*    wait_timelines;
+    const uint64_t*             wait_values;
+} fnd_gfx_present_info;
 
-void fnd_gfx_window_present(
-    fnd_gfx_window*     window, 
-    uint32_t            target_index, 
-    uint32_t            wait_timeline_count,    
-    fnd_gfx_timeline**  wait_timelines, 
-    uint64_t*           wait_signals, 
-    fnd_gfx_timeline*   wait_finished_timeline, 
-    uint64_t            wait_finished_signal
-);
+int fnd_gfx_window_present(fnd_gfx_window*, const fnd_gfx_present_info* info);
 
-fnd_gfx_texture*        fnd_gfx_window_get_attachment_color(fnd_gfx_window*, uint32_t target_index);
-fnd_gfx_texture_format  fnd_gfx_window_get_attachment_format(fnd_gfx_window*);
+// valid until next acquire
+fnd_gfx_texture*        fnd_gfx_window_query_image (fnd_gfx_window*, uint32_t image_index);
+fnd_gfx_texture_format  fnd_gfx_window_query_format(fnd_gfx_window*);
 
 // ===========================
 // General Commands (cmd)
-// Can only be called inside 
-// command list recorder callback
+// Only inside recorder callback, on the list it received
 
-/*void fnd_gfx_cmd_declare_buffer_use(
-    fnd_gfx_usage_type          producer,
-    fnd_gfx_usage_type          consumer,
-    uint32_t                buffers_count,
-    fnd_gfx_buffer**            buffers
-);*/
+// Declare resource use change, orders accesses and changes texture layout
+void fnd_gfx_cmd_use_buffer (fnd_gfx_commands*, fnd_gfx_buffer*,  fnd_gfx_use before, fnd_gfx_use after);
+void fnd_gfx_cmd_use_texture(fnd_gfx_commands*, fnd_gfx_texture*, fnd_gfx_use before, fnd_gfx_use after);
+
+// Shader constants, offset and bytes multiple of 4, compute and graphics domains
+void fnd_gfx_cmd_write_constants(fnd_gfx_commands*, uint32_t offset, uint32_t bytes, const void* data);
 
 // ===========================
 // Transfer Commands (tcmd)
-// Can only be called inside 
-// command list recorder callback
+// Only inside recorder callback, on the list it received
+
+typedef struct fnd_gfx_texture_region {
+    uint32_t                    mip_level;
+    uint32_t                    array_layer;
+    fnd_gfx_texture_dimensions  offset;
+    fnd_gfx_texture_dimensions  size;
+} fnd_gfx_texture_region;
 
 void fnd_gfx_tcmd_copy_staging_to_buffer(
-    fnd_gfx_staging*            staging,
-    fnd_gfx_buffer*             target_buffer,
-    uint64_t                    staging_region_offset,
-    uint64_t                    buffer_write_region_offset,
-    uint64_t                    buffer_write_region_size
+    fnd_gfx_commands*   commands,
+    fnd_gfx_staging*    source,
+    fnd_gfx_buffer*     target,
+    uint64_t            source_offset,
+    uint64_t            target_offset,
+    uint64_t            bytes
 );
 
-void fnd_gfx_tcmd_copy_staging_to_texture(
-    fnd_gfx_staging*            staging,
-    fnd_gfx_texture*            target_texture,
-    uint64_t                    staging_region_offset,
-    fnd_gfx_texture_dimensions  texture_write_region_offset,
-    fnd_gfx_texture_dimensions  texture_write_region_size
+void fnd_gfx_tcmd_copy_buffer_to_staging(
+    fnd_gfx_commands*   commands,
+    fnd_gfx_buffer*     source,
+    fnd_gfx_staging*    target,
+    uint64_t            source_offset,
+    uint64_t            target_offset,
+    uint64_t            bytes
 );
 
 void fnd_gfx_tcmd_copy_buffer_to_buffer(
-    fnd_gfx_buffer* source_buffer,
-    fnd_gfx_buffer* target_buffer,
-    uint64_t        source_region_offset,
-    uint64_t        target_region_offset,
-    uint64_t        target_region_size
+    fnd_gfx_commands*   commands,
+    fnd_gfx_buffer*     source,
+    fnd_gfx_buffer*     target,
+    uint64_t            source_offset,
+    uint64_t            target_offset,
+    uint64_t            bytes
+);
+
+// staging data is tightly packed
+void fnd_gfx_tcmd_copy_staging_to_texture(
+    fnd_gfx_commands*       commands,
+    fnd_gfx_staging*        source,
+    fnd_gfx_texture*        target,
+    uint64_t                source_offset,
+    fnd_gfx_texture_region  target_region
+);
+
+void fnd_gfx_tcmd_copy_texture_to_staging(
+    fnd_gfx_commands*       commands,
+    fnd_gfx_texture*        source,
+    fnd_gfx_staging*        target,
+    fnd_gfx_texture_region  source_region,
+    uint64_t                target_offset
 );
 
 // ===========================
 // Graphics Commands (gcmd)
-// Can only be called inside 
-// command list recorder callback
+// Only inside recorder callback, on the list it received
 
 typedef struct fnd_gfx_gcmd_rendering_attachment_info {
-    fnd_gfx_color       clear_color;
+    fnd_gfx_texture*    texture;        // mip 0, layer 0 is rendered
     fnd_gfx_load_op     load_op;
     fnd_gfx_store_op    store_op;
-    fnd_gfx_texture*    texture;
+    fnd_gfx_color       clear_color;    // color attachments
+    float               clear_depth;    // depth stencil attachment
+    uint32_t            clear_stencil;  // depth stencil attachment
 } fnd_gfx_gcmd_rendering_attachment_info;
 
 typedef struct fnd_gfx_gcmd_rendering_info {
-    int32_t                                 area_offset_x, area_offset_y;
-    uint32_t                                area_width, area_height;
-    uint32_t                                color_attachments_count;
-    fnd_gfx_gcmd_rendering_attachment_info*     color_attachments;
-    fnd_gfx_gcmd_rendering_attachment_info*     depth_stencil_attachment; // nullable
+    uint32_t                                        area_offset_x, area_offset_y;
+    uint32_t                                        area_width, area_height;
+    uint32_t                                        color_attachments_count;
+    const fnd_gfx_gcmd_rendering_attachment_info*   color_attachments;
+    const fnd_gfx_gcmd_rendering_attachment_info*   depth_stencil_attachment;   // nullable
 } fnd_gfx_gcmd_rendering_info;
 
-void fnd_gfx_gcmd_begin_rendering (fnd_gfx_gcmd_rendering_info* info);
-void fnd_gfx_gcmd_finish_rendering();
+void fnd_gfx_gcmd_begin_rendering (fnd_gfx_commands*, const fnd_gfx_gcmd_rendering_info* info);
+void fnd_gfx_gcmd_finish_rendering(fnd_gfx_commands*);
 
-void fnd_gfx_gcmd_bind_graphics_pipeline(fnd_gfx_pipeline* pipeline);
-
-void fnd_gfx_gcmd_write_constants(
-    fnd_gfx_pipeline*    pipeline, 
-    fnd_gfx_shader_stage stage, 
-    uint32_t             offset,
-    uint32_t             bytes, 
-    void*                data
-);
+void fnd_gfx_gcmd_bind_graphics_pipeline(fnd_gfx_commands*, fnd_gfx_pipeline* pipeline);
 
 void fnd_gfx_gcmd_draw(
-    uint32_t vertices_base,
-    uint32_t vertices_count,
-    uint32_t instances_base,
-    uint32_t instances_count
+    fnd_gfx_commands*   commands,
+    uint32_t            vertices_base,
+    uint32_t            vertices_count,
+    uint32_t            instances_base,
+    uint32_t            instances_count
 );
 
 void fnd_gfx_gcmd_set_scissors(
-    int32_t root_x,  int32_t  root_y,
-    uint32_t width,  uint32_t height
+    fnd_gfx_commands*   commands,
+    uint32_t root_x,    uint32_t root_y,
+    uint32_t width,     uint32_t height
 );
 
 void fnd_gfx_gcmd_set_viewport(
-    int32_t root_x,  int32_t  root_y,
-    uint32_t width,  uint32_t height
+    fnd_gfx_commands*   commands,
+    int32_t  root_x,    int32_t  root_y,
+    uint32_t width,     uint32_t height
 );
-
 
 // ===========================
 // Helpers
@@ -576,7 +666,7 @@ static inline uint64_t fnd_gfx_texture_format_get_pixel_bytes(fnd_gfx_texture_fo
         case fnd_gfx_texture_format_rg32_float:             return 8;
         case fnd_gfx_texture_format_rgba32_float:           return 16;
         case fnd_gfx_texture_format_depth16_unorm:          return 2;
-        case fnd_gfx_texture_format_depth24_unorm_stencil8: return 4;
+        case fnd_gfx_texture_format_depth24_unorm_stencil8: return 4;   // depth aspect copies
         case fnd_gfx_texture_format_depth32_float:          return 4;
     } return 0;
 }
@@ -586,16 +676,8 @@ static inline uint64_t fnd_gfx_texture_format_get_pixel_bytes(fnd_gfx_texture_fo
 #ifdef FUNDATIO_GRAPHICS_IMPL
 #ifdef FUNDATIO_GRAPHICS_VULKAN
 
-/*
-    Vulkan branch uses extensions:
-    - VK_KHR_SWAPCHAIN_EXTENSION
-    - VK_KHR_timeline_semaphore
-    - VK_KHR_dynamic_rendering
-    - VK_KHR_synchronisation_2
-*/
-
 // ===========================
-// Depedency
+// Dependency
 
 #include <stdlib.h>
 #include <string.h>
@@ -604,565 +686,572 @@ static inline uint64_t fnd_gfx_texture_format_get_pixel_bytes(fnd_gfx_texture_fo
 #include "../../../depedency/volk/volk.h"
 #include "../../../depedency/volk/volk.c"
 
+#define GLFW_INCLUDE_VULKAN
+#include <GLFW/glfw3.h>
+
 #include "fundatio/algorithm/partitioner.h"
 #include "fundatio/platform/threads.h"
 
 // ===========================
 // Config
 
-// Command Allocators
-
-// Guaranteed to cover entire aindex range, no checking needed
-#define HARDWARE_COMMANDS_ALLOCATORS_COUNT 256
-
-// Guaranteed to cover entire work group index range, no checking needed
-#define HARDWARE_MAX_WORK_GROUPS 256
-
-// Instance Extensions
-
-const char** config_instance_extensions_array = (const char*[]){
-    "VK_KHR_get_physical_device_properties2"
-};
-const uint32_t config_instance_extensions_count = 1;
-
-// Validation Extensions
+#define LIBRARY_MAX_DEVICES         16
+#define LIBRARY_MAX_EXTENSIONS      16
+#define HARDWARE_MAX_FAMILIES       16
+#define HARDWARE_MAX_WORK_GROUPS    256                     // covers entire uint8_t range
+#define HARDWARE_COMMAND_ALLOCATORS 256                     // covers entire uint8_t range
+#define HARDWARE_POOL_BYTES         ((VkDeviceSize)64 << 20)
+#define WINDOW_MAX_IMAGES           8
+#define WINDOW_ACQUIRE_SLOTS        (WINDOW_MAX_IMAGES + 1)
 
 #ifdef FUNDATIO_GRAPHICS_VALIDATE
-    static const char* validation_layers[] = {"VK_LAYER_KHRONOS_validation"};
-    const char**    config_validation_layers_array = &validation_layers[0];
-    const uint32_t  config_validation_layers_count = 1;
-#else 
-    const char**    config_validation_layers_array = NULL;
-    const uint32_t  config_validation_layers_count = 0;
+    static const char* const validation_layers[] = {"VK_LAYER_KHRONOS_validation"};
+    static const uint32_t    validation_layers_count = 1;
+#else
+    static const char* const* const validation_layers = NULL;
+    static const uint32_t           validation_layers_count = 0;
 #endif
 
-// Device Extensions
+static const fnd_thr_mutex_create_info mutex_create_info; // zero initialized
 
-const char** config_required_device_extensions_array = (const char*[]){  
-    VK_KHR_MULTIVIEW_EXTENSION_NAME,                // create renderpass2 depedency
-    VK_KHR_MAINTENANCE2_EXTENSION_NAME,             // create renderpass2 depedency
-    VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,      // depth stencil resolve depedency
-    VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,    // dynamic rendering depedency
-    VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
-    VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
-    VK_KHR_MAINTENANCE3_EXTENSION_NAME,             // descriptor indexing depedency
-    VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
-    VK_KHR_SWAPCHAIN_EXTENSION_NAME
-};
-const uint32_t config_required_device_extensions_count = 9;
+static fnd_thr_mutex* create_mutex(void)            { return fnd_thr_create_mutex(&mutex_create_info); }
+static void           free_mutex(fnd_thr_mutex* m)  { if (m) fnd_thr_free_mutex(m); }
 
-// Pipelines Dynamic State
-
-const VkDynamicState* config_all_pipelines_dynamic_state_array = (VkDynamicState[]){
-    VK_DYNAMIC_STATE_VIEWPORT,
-    VK_DYNAMIC_STATE_SCISSOR
-};
-const uint32_t config_all_pipelines_dynamic_state_count = 2;
+static uint32_t min_u32(uint32_t l, uint32_t r) { return l < r ? l : r; }
+static uint32_t max_u32(uint32_t l, uint32_t r) { return l > r ? l : r; }
 
 // ===========================
-// Windowing Platform Library Forward
+// Conversions
 
-int     windowing_platform_init(fnd_gfx_library*);
-void    windowing_platform_term(fnd_gfx_library*);
-int     windowing_platform_get_required_extensions(fnd_gfx_library*, uint32_t* count, const char*** names);
-int     windowing_platform_query_presentation_support(fnd_gfx_library*, VkPhysicalDevice device);
-int     windowing_platform_create_test_surface(fnd_gfx_library* library, VkSurfaceKHR* surface, void** other_data_storage);
-void    windowing_platform_free_test_surface  (fnd_gfx_library*, VkSurfaceKHR surface, void* other_data_return);
+#define TABLE_HAS(table, value) ((uint32_t)(value) < sizeof(table) / sizeof(*(table)))
+#define TABLE(table, value)     (assert(TABLE_HAS(table, value)), (table)[(value)])
 
-// ===========================
-// Physical Device Queries
+static const VkFormat vk_formats[] = {
+    VK_FORMAT_UNDEFINED,
+    VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
+    VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+    VK_FORMAT_D16_UNORM, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT,
+};
 
-int check_physical_device_extension_support(VkPhysicalDevice device) {
-    uint32_t extensions_count; vkEnumerateDeviceExtensionProperties(device, 0, &extensions_count, 0);
+static const VkDescriptorType vk_descriptor_types[] = {
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+};
 
-    VkExtensionProperties* available_extensions = malloc(sizeof(VkExtensionProperties) * extensions_count);
-    vkEnumerateDeviceExtensionProperties(device, 0, &extensions_count, available_extensions);
+static const VkFilter               vk_filters[]        = {VK_FILTER_NEAREST, VK_FILTER_LINEAR};
+static const VkSamplerMipmapMode    vk_mipmap_modes[]   = {VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_MIPMAP_MODE_LINEAR};
+static const VkSamplerAddressMode   vk_wrappings[]      = {
+    VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+};
+static const VkShaderStageFlagBits  vk_shader_stages[]  = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+static const VkPrimitiveTopology    vk_topologies[]     = {
+    VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+};
+static const VkCullModeFlags        vk_cull_modes[]     = {VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_AND_BACK};
+static const VkPolygonMode          vk_fill_modes[]     = {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE};
+static const VkBlendOp              vk_blend_ops[]      = {VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
+static const VkBlendFactor          vk_blend_factors[]  = {
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+    VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+    VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+    VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+    VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+};
+static const VkCompareOp            vk_compare_ops[]    = {
+    VK_COMPARE_OP_LESS, VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER, VK_COMPARE_OP_GREATER_OR_EQUAL,
+    VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS,
+};
+static const VkAttachmentLoadOp     vk_load_ops[]       = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+static const VkAttachmentStoreOp    vk_store_ops[]      = {VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_STORE_OP_DONT_CARE};
 
-    uint32_t unfound_required_extensions = config_required_device_extensions_count;
-    for (uint32_t i = 0; i < extensions_count; i++) {
-        VkExtensionProperties* extension = &available_extensions[i];
-        
-        for (uint32_t j = 0; j < config_required_device_extensions_count; j++) {
-            const char* required = config_required_device_extensions_array[j];
-            if (strcmp(extension->extensionName, required) == 0) unfound_required_extensions--;
-        }
-    }
-
-    free(available_extensions);
-    if (unfound_required_extensions == 0) return 1;
-    return 0;
+static fnd_gfx_texture_format fnd_format_from_vk(VkFormat format) {
+    for (uint32_t i = 1; i < sizeof(vk_formats) / sizeof(*vk_formats); i++) {
+        if (vk_formats[i] == format) return (fnd_gfx_texture_format)i;
+    } return fnd_gfx_texture_format_undefined;
 }
 
-int check_physical_device_feature_support(VkPhysicalDevice device) {
-    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-        .timelineSemaphore = VK_TRUE
-    };
-
-    VkPhysicalDeviceFeatures2 features2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &timeline_features
-    };
-
-    vkGetPhysicalDeviceFeatures2(device, &features2);
-    if (!timeline_features.timelineSemaphore) return 0;
-
-    return 1;
-}
-
-typedef struct queues_family_info {
-    uint32_t family[fnd_gfx_command_domain_count];
-    uint32_t count [fnd_gfx_command_domain_count];
-    int      presentation_separate;
-    uint32_t presentation_family;
-    uint32_t presentation_count;
-} queues_family_info;
- 
-queues_family_info get_physical_device_queues_family_info(fnd_gfx_library* library, VkPhysicalDevice device, int windowing_enabled) {
-    // Enumerate queue families
-    uint32_t family_count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &family_count, NULL);
-    
-    // Pull families info
-    VkQueueFamilyProperties* families = malloc(sizeof(VkQueueFamilyProperties) * family_count);
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &family_count, families);
-    
-    // Initialize info structure
-    queues_family_info info = {0};
-    
-    // Create test surface to test for presentation
-    VkSurfaceKHR surface; void* other_surface_info;
-    if (windowing_enabled) {
-        if (!windowing_platform_create_test_surface(library, &surface, &other_surface_info)) {
-            free(families); return info;
-        }
+static VkImageAspectFlags format_aspects(fnd_gfx_texture_format format) {
+    switch (format) {
+    case fnd_gfx_texture_format_depth16_unorm:
+    case fnd_gfx_texture_format_depth32_float:          return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case fnd_gfx_texture_format_depth24_unorm_stencil8: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default:                                            return VK_IMAGE_ASPECT_COLOR_BIT;
     }
-
-    // For rating queue for presentation
-    // The bigger value the better, 0 means not found
-    // 4 points - separate queue
-    // 3 points - prefer graphics + present queue
-    // 2 points - prefer compute  + present queue
-    // 1 points - prefer transfer + present queue
-    int current_presentation_queue_score = 0;
-    
-    // Walk queue families and categorize them
-    for (uint32_t i = 0; i < family_count; i++) {
-        VkQueueFlags flags = families[i].queueFlags;
-        int has_graphics = (flags & VK_QUEUE_GRAPHICS_BIT);
-        int has_compute  = (flags & VK_QUEUE_COMPUTE_BIT);
-        int has_transfer = (flags & VK_QUEUE_TRANSFER_BIT);
-        
-        // Check for presentation support
-        if (windowing_enabled) {
-            VkBool32 presentation_support = 0; vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &presentation_support);
-
-            if (presentation_support) {
-                int is_separate = !has_graphics && !has_compute && !has_transfer;
-                int this_score  = 0;
-
-                if      (is_separate)  this_score = 4;
-                else if (has_graphics) this_score = 3;
-                else if (has_compute)  this_score = 2;
-                else if (has_transfer) this_score = 1;
-
-                if (this_score > current_presentation_queue_score) {
-                    current_presentation_queue_score = this_score;
-                    info.presentation_separate  = is_separate;
-                    info.presentation_family    = i;
-                    info.presentation_count     = families[i].queueCount;
-                }
-            }
-        }
-        
-        // Graphics domain: has graphics (and implicitly compute and transfer)
-        if (has_graphics && info.count[fnd_gfx_command_domain_graphics] == 0) {
-            info.family[fnd_gfx_command_domain_graphics] = i;
-            info.count [fnd_gfx_command_domain_graphics] = families[i].queueCount;
-        }
-        // Compute domain: has compute (and implicitly transfer) but not graphics
-        else if (!has_graphics && has_compute && info.count[fnd_gfx_command_domain_compute] == 0) {
-            info.family[fnd_gfx_command_domain_compute] = i;
-            info.count [fnd_gfx_command_domain_compute] = families[i].queueCount;
-        }
-        // Transfer domain: only transfer, no graphics or compute
-        else if (!has_graphics && !has_compute && has_transfer && info.count[fnd_gfx_command_domain_transfer] == 0) {
-            info.family[fnd_gfx_command_domain_transfer] = i;
-            info.count [fnd_gfx_command_domain_transfer] = families[i].queueCount;
-        }
-    }
-    
-    // Free test surface
-    if (windowing_enabled) {
-        windowing_platform_free_test_surface(library, surface, other_surface_info);
-    }
-    
-    // Free families info and return
-    free(families);
-    return info;
 }
 
 // ===========================
 // Library
 
 struct fnd_gfx_library {
-    VkInstance  instance;
-    void*       windowing;
+    VkInstance                  instance;
+    int                         windowing;
+    uint32_t                    device_count;
+    VkPhysicalDevice            devices   [LIBRARY_MAX_DEVICES];
+    VkPhysicalDeviceProperties  properties[LIBRARY_MAX_DEVICES];
 };
 
-static int was_vulkan_loaded = 0;
-fnd_gfx_library* fnd_gfx_create_library(const fnd_gfx_library_create_info* info) {
-    if (!was_vulkan_loaded) {
-        if (volkInitialize() == VK_SUCCESS) {
-            was_vulkan_loaded = 1;
-        }  else return NULL;
+static fnd_gfx_library* live_library = NULL;
+static int              volk_loaded  = 0;
+
+static int instance_extension_available(const char* name) {
+    uint32_t count = 0; if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS) return 0;
+    VkExtensionProperties* extensions = malloc(count * sizeof(VkExtensionProperties)); if (!extensions) return 0;
+
+    int found = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, extensions) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count && !found; i++) found = strcmp(extensions[i].extensionName, name) == 0;
     }
-     
+    free(extensions); return found;
+}
+
+fnd_gfx_library* fnd_gfx_create_library(const fnd_gfx_library_create_info* info) {
+    if (live_library) return NULL; // one library at a time
+
+    if (!volk_loaded) {
+        if (volkInitialize() != VK_SUCCESS) return NULL;
+        volk_loaded = 1;
+    }
+    if (volkGetInstanceVersion() < VK_API_VERSION_1_3) return NULL;
+
     fnd_gfx_library* library = calloc(1, sizeof(fnd_gfx_library));
     if (!library) return NULL;
 
-    VkApplicationInfo app_info = {
-        .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName   = "fundatio Graphics App",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName        = "No Engine",
-        .engineVersion      = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion         = VK_API_VERSION_1_0,
-    };
+    const char*           extensions[LIBRARY_MAX_EXTENSIONS];
+    uint32_t              extensions_count = 0;
+    VkInstanceCreateFlags flags = 0;
 
-    VkInstanceCreateInfo create_info = {
+    // Windowing platform
+    if (info->enable_windowing) {
+    #if GLFW_VERSION_MAJOR * 100 + GLFW_VERSION_MINOR >= 304
+        glfwInitVulkanLoader(vkGetInstanceProcAddr);
+    #endif
+        if (!glfwInit()) goto _fail;
+        library->windowing = 1;
+        if (!glfwVulkanSupported()) goto _fail;
+
+        uint32_t platform_count = 0; const char** platform_names = glfwGetRequiredInstanceExtensions(&platform_count);
+        if (!platform_names || platform_count >= LIBRARY_MAX_EXTENSIONS) goto _fail;
+        for (uint32_t i = 0; i < platform_count; i++) extensions[extensions_count++] = platform_names[i];
+    }
+
+    // Portability drivers (MoltenVK) are only listed on request
+    if (instance_extension_available(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        extensions[extensions_count++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+
+    if (vkCreateInstance(&(VkInstanceCreateInfo){
         .sType                      = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo           = &app_info,
-        .enabledLayerCount          = config_validation_layers_count,
-        .ppEnabledLayerNames        = config_validation_layers_array,
-    };
-
-    if (!windowing_platform_init(library)) goto _fail;
-
-    uint32_t     platform_extension_count;
-    const char** platform_extension_names;
-    
-    if (!windowing_platform_get_required_extensions(library, &platform_extension_count, &platform_extension_names)) goto _fail;
-
-    uint32_t     enabled_extensions_combined_count = platform_extension_count + config_instance_extensions_count;
-    const char** enabled_extensions_combined = malloc(enabled_extensions_combined_count * sizeof(const char*));
-
-    memcpy(
-        enabled_extensions_combined, 
-        config_instance_extensions_array, 
-        config_instance_extensions_count * sizeof(const char*)
-    );
-
-    memcpy(
-        enabled_extensions_combined + config_instance_extensions_count, 
-        platform_extension_names, 
-        platform_extension_count * sizeof(const char*)
-    );
-
-    create_info.enabledExtensionCount   = enabled_extensions_combined_count;
-    create_info.ppEnabledExtensionNames = enabled_extensions_combined;
-
-    VkResult result = vkCreateInstance(&create_info, 0, &library->instance);
-    free(enabled_extensions_combined); if (result != VK_SUCCESS) goto _fail;
-
+        .flags                      = flags,
+        .pApplicationInfo           = &(VkApplicationInfo){
+            .sType          = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pEngineName    = "fundatio",
+            .apiVersion     = VK_API_VERSION_1_3,
+        },
+        .enabledLayerCount          = validation_layers_count,
+        .ppEnabledLayerNames        = validation_layers,
+        .enabledExtensionCount      = extensions_count,
+        .ppEnabledExtensionNames    = extensions,
+    }, NULL, &library->instance) != VK_SUCCESS) goto _fail;
     volkLoadInstance(library->instance);
+
+    // Cache devices, VK_INCOMPLETE truncates to LIBRARY_MAX_DEVICES
+    library->device_count = LIBRARY_MAX_DEVICES;
+    VkResult result = vkEnumeratePhysicalDevices(library->instance, &library->device_count, library->devices);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) goto _fail;
+    for (uint32_t i = 0; i < library->device_count; i++) vkGetPhysicalDeviceProperties(library->devices[i], &library->properties[i]);
+
+    live_library = library;
     return library;
 
-_fail: windowing_platform_term(library); free(library); return NULL;
+_fail: fnd_gfx_free_library(library); return NULL;
 }
 
 void fnd_gfx_free_library(fnd_gfx_library* library) {
     if (!library) return;
-    vkDestroyInstance(library->instance, 0);
-    windowing_platform_term(library);
+    if (library->instance) vkDestroyInstance(library->instance, NULL);
+    if (library->windowing) glfwTerminate();
+    if (live_library == library) live_library = NULL;
     free(library);
 }
 
-int get_physical_device_at_index(fnd_gfx_library* library, uint32_t index, VkPhysicalDevice* target) {
-    if (!library || !library->instance) return 0;
-    
-    uint32_t device_count = 0; if (vkEnumeratePhysicalDevices(library->instance, &device_count, NULL) != VK_SUCCESS) return 0;
-    if (index >= device_count) return 0;
-    
-    VkPhysicalDevice* devices = malloc(device_count * sizeof(VkPhysicalDevice)); if (!devices) return 0;
-    if (vkEnumeratePhysicalDevices(library->instance, &device_count, devices) != VK_SUCCESS) { free(devices); return 0; }
-
-    *target = devices[index]; free(devices); return 1;
-}
-
 uint32_t fnd_gfx_library_query_hardware_count(fnd_gfx_library* library) {
-    if (!library || !library->instance) return 0;
-    uint32_t device_count = 0; if (vkEnumeratePhysicalDevices(library->instance, &device_count, NULL) != VK_SUCCESS) return 0;
-    return device_count;
+    return library ? library->device_count : 0;
 }
 
-char* fnd_gfx_library_query_hardware_name(fnd_gfx_library* library, uint32_t index) {
-    VkPhysicalDevice device; if (!get_physical_device_at_index(library, index, &device)) return NULL;
-
-    VkPhysicalDeviceProperties properties; vkGetPhysicalDeviceProperties(device, &properties);
-    char* device_name = malloc(sizeof(char) * VK_MAX_PHYSICAL_DEVICE_NAME_SIZE); if (!device_name) return NULL;
-    strncpy(device_name, properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
-    device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\0';
-
-    return device_name;
-}
-
-// check if hardware support required extensions
-int fnd_gfx_library_query_hardware_supported(fnd_gfx_library* library, uint32_t index) {
-    VkPhysicalDevice device; if (!get_physical_device_at_index(library, index, &device)) return 0;
-    int success = 1;
-    success &= check_physical_device_extension_support(device);
-    success &= check_physical_device_feature_support(device);
-    return success;
-}
-
-int fnd_gfx_library_query_hardware_windowing_support(fnd_gfx_library* library, uint32_t index) {
-    VkPhysicalDevice device; if (!get_physical_device_at_index(library, index, &device)) return 0;
-    
-    // Query presentation support with platform-specific surface
-    int supports_windowing = windowing_platform_query_presentation_support(library, device); 
-    return supports_windowing;
-}
-
-uint8_t fnd_gfx_library_query_hardware_concurrent_work_groups(fnd_gfx_library* library, uint32_t index, fnd_gfx_command_domain domain) {
-    VkPhysicalDevice   device; if (!get_physical_device_at_index(library, index, &device)) return 0;
-    queues_family_info qf_info = get_physical_device_queues_family_info(library, device, 0);
-    uint8_t count = qf_info.count[domain] > 255 ? 255 : qf_info.count[domain];
-    return count;
+const char* fnd_gfx_library_query_hardware_name(fnd_gfx_library* library, uint32_t index) {
+    if (!library || index >= library->device_count) return NULL;
+    return library->properties[index].deviceName;
 }
 
 // ===========================
-// Hardware Allocators Forwards
+// Physical Device Queries
 
-int  hardware_init_command_allocators(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info*);
-void hardware_free_command_allocators(fnd_gfx_hardware* hardware);
+typedef struct device_features {
+    VkPhysicalDeviceFeatures2           core;
+    VkPhysicalDeviceVulkan12Features    v12;
+    VkPhysicalDeviceVulkan13Features    v13;
+} device_features;
 
-int  hardware_init_memory_allocators(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info*);
-void hardware_free_memory_allocators(fnd_gfx_hardware* hardware);
+// chain is self referencing, features must not be moved
+static void init_device_features(device_features* features) {
+    *features = (device_features){
+        .core = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2},
+        .v12  = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES},
+        .v13  = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES},
+    };
+    features->core.pNext = &features->v12;
+    features->v12.pNext  = &features->v13;
+}
 
-int  hardware_init_shader_access(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info*);
-void hardware_free_shader_access(fnd_gfx_hardware* hardware);
+static int device_extension_available(VkPhysicalDevice device, const char* name) {
+    uint32_t count = 0; if (vkEnumerateDeviceExtensionProperties(device, NULL, &count, NULL) != VK_SUCCESS) return 0;
+    VkExtensionProperties* extensions = malloc(count * sizeof(VkExtensionProperties)); if (!extensions) return 0;
+
+    int found = 0;
+    if (vkEnumerateDeviceExtensionProperties(device, NULL, &count, extensions) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count && !found; i++) found = strcmp(extensions[i].extensionName, name) == 0;
+    }
+    free(extensions); return found;
+}
+
+// Base requirements, dynamic rendering, synchronization2 and timelines are core 1.3
+int fnd_gfx_library_query_hardware_supported(fnd_gfx_library* library, uint32_t index) {
+    if (!library || index >= library->device_count) return 0;
+    if (library->properties[index].apiVersion < VK_API_VERSION_1_3) return 0;
+
+    device_features f; init_device_features(&f);
+    vkGetPhysicalDeviceFeatures2(library->devices[index], &f.core);
+
+    return f.v12.runtimeDescriptorArray
+        && f.v12.descriptorBindingPartiallyBound
+        && f.v12.descriptorBindingUpdateUnusedWhilePending
+        && f.v12.descriptorBindingStorageBufferUpdateAfterBind
+        && f.v12.descriptorBindingSampledImageUpdateAfterBind
+        && f.v12.shaderStorageBufferArrayNonUniformIndexing
+        && f.v12.shaderSampledImageArrayNonUniformIndexing;
+}
+
+static uint32_t query_families(VkPhysicalDevice device, VkQueueFamilyProperties families[HARDWARE_MAX_FAMILIES]) {
+    uint32_t count = HARDWARE_MAX_FAMILIES;
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families);
+    return count;
+}
+
+int fnd_gfx_library_query_hardware_windowing_support(fnd_gfx_library* library, uint32_t index) {
+    if (!library || !library->windowing || index >= library->device_count) return 0;
+    VkPhysicalDevice device = library->devices[index];
+    if (!device_extension_available(device, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) return 0;
+
+    VkQueueFamilyProperties families[HARDWARE_MAX_FAMILIES];
+    uint32_t families_count = query_families(device, families);
+    for (uint32_t f = 0; f < families_count; f++) {
+        if (glfwGetPhysicalDevicePresentationSupport(library->instance, device, f)) return 1;
+    }
+    return 0;
+}
+
+// Dedicated family per domain, UINT32_MAX if none
+static void find_dedicated_families(const VkQueueFamilyProperties* families, uint32_t count, uint32_t out[fnd_gfx_command_domain_count]) {
+    for (uint32_t d = 0; d < fnd_gfx_command_domain_count; d++) out[d] = UINT32_MAX;
+    for (uint32_t i = 0; i < count; i++) {
+        VkQueueFlags flags = families[i].queueFlags;
+        int g = (flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+        int c = (flags & VK_QUEUE_COMPUTE_BIT)  != 0;
+        int t = (flags & VK_QUEUE_TRANSFER_BIT) != 0;
+        uint32_t domain = g ? fnd_gfx_command_domain_graphics : c ? fnd_gfx_command_domain_compute : t ? fnd_gfx_command_domain_transfer : UINT32_MAX;
+        if (domain != UINT32_MAX && out[domain] == UINT32_MAX) out[domain] = i;
+    }
+}
+
+// Domains fall back to more capable families: transfer -> compute -> graphics
+static uint32_t domain_family(const uint32_t dedicated[fnd_gfx_command_domain_count], fnd_gfx_command_domain domain) {
+    for (uint32_t d = domain; d < fnd_gfx_command_domain_count; d++) if (dedicated[d] != UINT32_MAX) return dedicated[d];
+    return UINT32_MAX;
+}
+
+uint8_t fnd_gfx_library_query_hardware_concurrent_work_groups(fnd_gfx_library* library, uint32_t index, fnd_gfx_command_domain domain) {
+    if (!library || index >= library->device_count || domain >= fnd_gfx_command_domain_count) return 0;
+    VkQueueFamilyProperties families[HARDWARE_MAX_FAMILIES];
+    uint32_t families_count = query_families(library->devices[index], families);
+
+    uint32_t dedicated[fnd_gfx_command_domain_count]; find_dedicated_families(families, families_count, dedicated);
+    uint32_t family = domain_family(dedicated, domain);
+    return family == UINT32_MAX ? 0 : (uint8_t)min_u32(families[family].queueCount, 255);
+}
 
 // ===========================
 // Hardware
 
-typedef struct command_allocator  command_allocator;
-typedef struct memory_allocator   memory_allocator;
-typedef struct bindless_allocator bindless_allocator;
+typedef struct hardware_queue {
+    VkQueue         queue;
+    fnd_thr_mutex*  mutex;      // queue access is externally synchronized
+} hardware_queue;
+
+typedef struct memory_pool {
+    VkDeviceMemory          memory;
+    void*                   mapped;         // persistent mapping of host visible memory
+    fnd_par_partitioner*    partitioner;
+    struct memory_pool*     next;
+} memory_pool;
+
+typedef struct memory_allocator {
+    fnd_thr_mutex*  mutex;
+    memory_pool*    first_pool;
+} memory_allocator;
+
+typedef struct memory_allocation {
+    memory_allocator*   allocator;
+    memory_pool*        pool;
+    fnd_par_partition*  partition;
+    VkDeviceSize        offset;
+} memory_allocation;
+
+// Buffers and images live in separate pools, so bufferImageGranularity never applies
+typedef enum memory_kind {
+    memory_kind_linear,
+    memory_kind_optimal,
+    memory_kind_count
+} memory_kind;
+
+typedef struct bind_cache {
+    uint32_t mask;                                  // bit[resource type] -> bound
+    uint32_t indices[fnd_gfx_resource_type_count];
+} bind_cache;
 
 struct fnd_gfx_hardware {
-    // Hardware device info
-    // Set at creation
-    fnd_gfx_library*                owning_library;
-    VkPhysicalDevice            physical_device;
-    VkPhysicalDeviceProperties  physical_device_properties;
-    VkDevice                    logical_device;
+    fnd_gfx_library*                    library;
+    VkPhysicalDevice                    physical_device;
+    VkPhysicalDeviceLimits              limits;
+    VkPhysicalDeviceMemoryProperties    memory_properties;
+    VkDevice                            device;
+    int                                 feature_wireframe;
+    int                                 feature_depth_clamp;
+    int                                 feature_cube_array;
 
-    // Loaded device functions
-    // Set at creation
-    PFN_vkCmdBeginRenderingKHR          vkCmdBeginRenderingKHR;
-    PFN_vkCmdEndRenderingKHR            vkCmdEndRenderingKHR;
-    PFN_vkSignalSemaphoreKHR            vkSignalSemaphoreKHR;
-    PFN_vkWaitSemaphoresKHR             vkWaitSemaphoresKHR;
-    PFN_vkGetSemaphoreCounterValueKHR   vkGetSemaphoreCounterValueKHR;
+    // Queues, set at creation
+    uint32_t            queue_count;
+    hardware_queue*     queues;
+    uint32_t            domain_family   [fnd_gfx_command_domain_count];    // UINT32_MAX when disabled
+    uint8_t             work_group_count[fnd_gfx_command_domain_count];
+    VkExtent3D          copy_granularity[fnd_gfx_command_domain_count];    // minImageTransferGranularity of domain family
+    hardware_queue*     work_group_queue[fnd_gfx_command_domain_count][HARDWARE_MAX_WORK_GROUPS];
+    hardware_queue*     present_queue;                                      // aliases a work group queue or is separate
+    uint32_t            present_family;
+    uint32_t            sharing_count;                                      // distinct domain families
+    uint32_t            sharing_families[fnd_gfx_command_domain_count];
 
-    // Work groups info
-    // Set at creation
-    uint8_t  work_group_count       [fnd_gfx_command_domain_count];                             // Requested work groups count
-    uint32_t work_group_queue_family[fnd_gfx_command_domain_count];                             // Mapping : domain to queue family
-    VkQueue  work_group_queue       [fnd_gfx_command_domain_count][HARDWARE_MAX_WORK_GROUPS];   // Mapping work groups to queues
-    VkQueue  presentation_queue;
-    uint32_t presentation_queue_family;
+    // Command pools per (aindex, domain), synchronized by contract
+    VkCommandPool       command_pools[HARDWARE_COMMAND_ALLOCATORS][fnd_gfx_command_domain_count];
 
-    // Command pools
-    // Mutexed, since will have to respond to queries from diffrent threads
-    // As command list (while creation) and not hardware is the API sync unit
-    // Managed by separate code section see "Command Allocation"
-    fnd_thr_mutex*          command_allocators_mutex;   // structure mutex
-    command_allocator*  command_allocators;         // indexed with allocator index
+    // Memory allocators per (type, kind)
+    memory_allocator    memory_allocators[VK_MAX_MEMORY_TYPES][memory_kind_count];
 
-    // Memory allocator data
-    // Managed by separate code section see "Memory Allocation"
-    VkPhysicalDeviceMemoryProperties memory_properties;  // queried from physical device
-    memory_allocator*                memory_allocators;  // per memory type
-
-    // Shader access
-    // Managed by separate code section see "Shader Access"
-    VkDescriptorSetLayout   bindless_descriptor_layout;
-    VkDescriptorPool        bindless_descriptor_pool;
-    VkDescriptorSet         bindless_descriptor;
-    bindless_allocator*     bindless_allocators;    // per resource type
+    // Shader access, one bindless set shared by every pipeline
+    VkDescriptorSetLayout   descriptor_layout;
+    VkDescriptorPool        descriptor_pool;
+    VkDescriptorSet         descriptor_set;
+    VkPipelineLayout        pipeline_layout;
+    fnd_thr_mutex*          bindless_mutex;                                 // guards free stacks, set writes and bind caches
+    uint32_t*               bindless_free;                                  // free index stacks, one block
+    uint32_t                bindless_free_offset[fnd_gfx_resource_type_count];
+    uint32_t                bindless_free_count [fnd_gfx_resource_type_count];
 };
 
-uint8_t queues_count_min(uint8_t desired_work_groups, uint32_t hardware_queues) {
-    return desired_work_groups < hardware_queues ? desired_work_groups : hardware_queues;
+static VkSharingMode hardware_sharing_mode(const fnd_gfx_hardware* hardware) {
+    return hardware->sharing_count > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
 }
 
-fnd_gfx_hardware* fnd_gfx_create_hardware(fnd_gfx_library* library, const fnd_gfx_hardware_create_info* info) {
-    fnd_gfx_hardware* hardware = calloc(1, sizeof(fnd_gfx_hardware));
-    hardware->owning_library = library;
+static int queue_submit(hardware_queue* queue, const VkSubmitInfo2* submit) {
+    fnd_thr_mutex_lock(queue->mutex);
+    VkResult result = vkQueueSubmit2(queue->queue, 1, submit, VK_NULL_HANDLE);
+    fnd_thr_mutex_unlock(queue->mutex);
+    return result == VK_SUCCESS;
+}
 
-    // Get physical device
-    if (!get_physical_device_at_index(library, info->hardware_index, &hardware->physical_device)) goto _fail;
+static int check_resource_limits(VkPhysicalDevice device, const uint32_t limit[fnd_gfx_resource_type_count]) {
+    VkPhysicalDeviceVulkan12Properties p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    vkGetPhysicalDeviceProperties2(device, &(VkPhysicalDeviceProperties2){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p
+    });
 
-    // Get queues family info
-    queues_family_info qf_info = get_physical_device_queues_family_info(
-        library, hardware->physical_device, info->enable_windowing
-    );
+    uint64_t resources = (uint64_t)limit[fnd_gfx_resource_type_uniform_buffer] + limit[fnd_gfx_resource_type_storage_buffer]
+                       + limit[fnd_gfx_resource_type_sampled_texture] + limit[fnd_gfx_resource_type_storage_texture];
 
-    // Assert for presentation queue
-    if (qf_info.presentation_count == 0 && info->enable_windowing) goto _fail;
+    return limit[fnd_gfx_resource_type_uniform_buffer]  <= p.maxPerStageDescriptorUpdateAfterBindUniformBuffers
+        && limit[fnd_gfx_resource_type_storage_buffer]  <= p.maxPerStageDescriptorUpdateAfterBindStorageBuffers
+        && limit[fnd_gfx_resource_type_sampled_texture] <= p.maxPerStageDescriptorUpdateAfterBindSampledImages
+        && limit[fnd_gfx_resource_type_storage_texture] <= p.maxPerStageDescriptorUpdateAfterBindStorageImages
+        && limit[fnd_gfx_resource_type_sampler]         <= p.maxPerStageDescriptorUpdateAfterBindSamplers
+        && resources                                    <= p.maxPerStageUpdateAfterBindResources;
+}
 
-    // Find queue families and counts
-    uint32_t domain_created_queues  [fnd_gfx_command_domain_count] = {0};
-    uint32_t domain_fallback_domain [fnd_gfx_command_domain_count] = {0};
-    for (uint32_t assigned_domain = 0; assigned_domain < fnd_gfx_command_domain_count; assigned_domain++) {
-        // by default read from the target domain
-        uint32_t read_domains[fnd_gfx_command_domain_count] = {assigned_domain};
-        uint32_t read_count = 1;
+typedef struct queue_plan {
+    uint32_t family_count;
+    uint32_t family_queues[HARDWARE_MAX_FAMILIES];          // queues created per family
+    uint32_t domain_family[fnd_gfx_command_domain_count];   // UINT32_MAX when disabled
+    uint32_t present_family;                                // UINT32_MAX without windowing
+} queue_plan;
 
-        // for selected domains allow fallback queue families
-        // in case hardware does not have dedicated queues
-        switch (assigned_domain) {
-        case fnd_gfx_command_domain_transfer: {
-            read_domains[0] = fnd_gfx_command_domain_transfer;
-            read_domains[1] = fnd_gfx_command_domain_compute;
-            read_domains[2] = fnd_gfx_command_domain_graphics;
-            read_count = 3;
-        } break;
-        case fnd_gfx_command_domain_compute: {
-            read_domains[0] = fnd_gfx_command_domain_compute;
-            read_domains[1] = fnd_gfx_command_domain_graphics;
-            read_count = 2;
-        } break;
-        }
+static int plan_queues(fnd_gfx_library* library, VkPhysicalDevice device, const fnd_gfx_hardware_create_info* info, queue_plan* plan) {
+    VkQueueFamilyProperties families[HARDWARE_MAX_FAMILIES];
+    *plan = (queue_plan){.family_count = query_families(device, families), .present_family = UINT32_MAX};
 
-        // walk possible domains
-        uint32_t read_domains_itr = 0;
-        while (1) {
-            uint32_t read_domain = read_domains[read_domains_itr];
-            domain_fallback_domain[assigned_domain] = read_domain;
+    uint32_t dedicated[fnd_gfx_command_domain_count];
+    find_dedicated_families(families, plan->family_count, dedicated);
 
-            // assign this queue family to domain
-            hardware->work_group_queue_family[assigned_domain] = qf_info.family[read_domain];
+    // Domains, family queues = max over its domains of min(work groups, available)
+    for (uint32_t d = 0; d < fnd_gfx_command_domain_count; d++) {
+        plan->domain_family[d] = UINT32_MAX;
+        if (info->work_groups_per_domain[d] == 0) continue;
 
-            // do not change user work groups count
-            // we will implicitly map queues to possibly bigger number
-            // just to keep user code simple
-            hardware->work_group_count[assigned_domain] = info->work_groups_per_domain[assigned_domain];
-            
-            // created queue count = min(desired work groups, available queues)
-            domain_created_queues[read_domain] = queues_count_min(
-                info->work_groups_per_domain[assigned_domain], qf_info.count[read_domain]
-            );
+        uint32_t f = domain_family(dedicated, (fnd_gfx_command_domain)d);
+        if (f == UINT32_MAX) return 0;
 
-            // if no queues, try to fallback
-            if (qf_info.count[read_domain] == 0 && info->work_groups_per_domain[assigned_domain] != 0) {
-                read_domains_itr++; if (read_domains_itr >= read_count) goto _fail; continue;
-            }
-
-            break; // found suitable queue family
-        }
+        plan->domain_family[d] = f;
+        plan->family_queues[f] = max_u32(plan->family_queues[f], min_u32(info->work_groups_per_domain[d], families[f].queueCount));
     }
 
-    // Set all queues priority to equal of 1.0f
-    float* queues_priorities = malloc(1024 * sizeof(float));
-    for (uint32_t i = 0; i < 1024; i++) queues_priorities[i] = 1.0f;
+    // Presentation, prefer graphics family, then any used family, then any family
+    if (info->enable_windowing) {
+        int best_score = 0;
+        for (uint32_t f = 0; f < plan->family_count; f++) {
+            if (!glfwGetPhysicalDevicePresentationSupport(library->instance, device, f)) continue;
+            int score = f == plan->domain_family[fnd_gfx_command_domain_graphics] ? 3 : plan->family_queues[f] ? 2 : 1;
+            if (score > best_score) { best_score = score; plan->present_family = f; }
+        }
+        if (plan->present_family == UINT32_MAX) return 0;
+        plan->family_queues[plan->present_family] = max_u32(plan->family_queues[plan->present_family], 1);
+    }
 
-    // Queues Creation Info
-    uint32_t                queues_create_info_itr = 0;
-    VkDeviceQueueCreateInfo queues_create_infos[fnd_gfx_command_domain_count + 1];  // +1 for possible presentation queue
+    return 1;
+}
 
-    for (uint32_t domain = 0; domain < fnd_gfx_command_domain_count; domain++) {
-        if (!domain_created_queues[domain]) continue;
-        queues_create_infos[queues_create_info_itr++] = (VkDeviceQueueCreateInfo){
-            .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = hardware->work_group_queue_family[domain],
-            .queueCount       = domain_created_queues[domain],
-            .pQueuePriorities = queues_priorities,
+static int  hardware_init_memory(fnd_gfx_hardware* hardware);
+static void hardware_free_memory(fnd_gfx_hardware* hardware);
+static int  hardware_init_shader_access(fnd_gfx_hardware* hardware, const uint32_t limit[fnd_gfx_resource_type_count]);
+static void hardware_free_shader_access(fnd_gfx_hardware* hardware);
+
+fnd_gfx_hardware* fnd_gfx_create_hardware(fnd_gfx_library* library, const fnd_gfx_hardware_create_info* info) {
+    uint32_t index = info->hardware_index;
+    if (!fnd_gfx_library_query_hardware_supported(library, index)) return NULL;
+    if (info->enable_windowing && !fnd_gfx_library_query_hardware_windowing_support(library, index)) return NULL;
+
+    VkPhysicalDevice physical_device = library->devices[index];
+    if (!check_resource_limits(physical_device, info->shader_resources_limit)) return NULL;
+
+    fnd_gfx_hardware* hardware = calloc(1, sizeof(fnd_gfx_hardware));
+    if (!hardware) return NULL;
+    hardware->library           = library;
+    hardware->physical_device   = physical_device;
+    hardware->limits            = library->properties[index].limits;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &hardware->memory_properties);
+
+    // Features
+    device_features supported; init_device_features(&supported);
+    vkGetPhysicalDeviceFeatures2(physical_device, &supported.core);
+
+    device_features enabled; init_device_features(&enabled);
+    enabled.v12.timelineSemaphore                               = VK_TRUE;
+    enabled.v12.runtimeDescriptorArray                          = VK_TRUE;
+    enabled.v12.descriptorBindingPartiallyBound                 = VK_TRUE;
+    enabled.v12.descriptorBindingUpdateUnusedWhilePending       = VK_TRUE;
+    enabled.v12.descriptorBindingStorageBufferUpdateAfterBind   = VK_TRUE;
+    enabled.v12.descriptorBindingSampledImageUpdateAfterBind    = VK_TRUE;
+    enabled.v12.shaderStorageBufferArrayNonUniformIndexing      = VK_TRUE;
+    enabled.v12.shaderSampledImageArrayNonUniformIndexing       = VK_TRUE;
+    enabled.v13.dynamicRendering                                = VK_TRUE;
+    enabled.v13.synchronization2                                = VK_TRUE;
+
+    // Required only when used
+    if (info->shader_resources_limit[fnd_gfx_resource_type_uniform_buffer]) {
+        if (!supported.v12.descriptorBindingUniformBufferUpdateAfterBind) goto _fail;
+        enabled.v12.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
+    }
+    if (info->shader_resources_limit[fnd_gfx_resource_type_storage_texture]) {
+        if (!supported.v12.descriptorBindingStorageImageUpdateAfterBind) goto _fail;
+        enabled.v12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    }
+
+    // Optional, checked by objects using them
+    enabled.core.features.fillModeNonSolid  = hardware->feature_wireframe   = supported.core.features.fillModeNonSolid;
+    enabled.core.features.depthClamp        = hardware->feature_depth_clamp = supported.core.features.depthClamp;
+    enabled.core.features.imageCubeArray    = hardware->feature_cube_array  = supported.core.features.imageCubeArray;
+
+    // Queues
+    queue_plan plan; if (!plan_queues(library, physical_device, info, &plan)) goto _fail;
+
+    float                   priorities[HARDWARE_MAX_WORK_GROUPS];
+    VkDeviceQueueCreateInfo queue_infos[HARDWARE_MAX_FAMILIES];
+    uint32_t                queue_infos_count = 0;
+    uint32_t                family_offset[HARDWARE_MAX_FAMILIES];
+
+    for (uint32_t i = 0; i < HARDWARE_MAX_WORK_GROUPS; i++) priorities[i] = 1.0f;
+    for (uint32_t f = 0; f < plan.family_count; f++) {
+        if (!plan.family_queues[f]) continue;
+        family_offset[f] = hardware->queue_count;
+        hardware->queue_count += plan.family_queues[f];
+        queue_infos[queue_infos_count++] = (VkDeviceQueueCreateInfo){
+            .sType              = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex   = f,
+            .queueCount         = plan.family_queues[f],
+            .pQueuePriorities   = priorities,
         };
     }
+    if (hardware->queue_count == 0) goto _fail;    // no work groups requested
 
-    // additional separate presentation queue
-    if (info->enable_windowing && qf_info.presentation_separate) queues_create_infos[queues_create_info_itr++] = (VkDeviceQueueCreateInfo){
-        .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = qf_info.presentation_family,
-        .queueCount       = 1,
-        .pQueuePriorities = queues_priorities,
-    };
+    // Device
+    const char* extensions[2]; uint32_t extensions_count = 0;
+    if (info->enable_windowing) extensions[extensions_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (device_extension_available(physical_device, "VK_KHR_portability_subset")) extensions[extensions_count++] = "VK_KHR_portability_subset";
 
-    // Device Creation
-    // Enable required extensions and features
-
-    VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing_features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
-        .runtimeDescriptorArray                         = VK_TRUE,
-        .shaderStorageBufferArrayNonUniformIndexing     = VK_TRUE,
-        .descriptorBindingUniformBufferUpdateAfterBind  = VK_TRUE,
-        .descriptorBindingStorageBufferUpdateAfterBind  = VK_TRUE,
-        .descriptorBindingStorageImageUpdateAfterBind   = VK_TRUE,
-        .descriptorBindingSampledImageUpdateAfterBind   = VK_TRUE
-    };
-    
-    VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamic_rendering_features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
-        .pNext = &descriptor_indexing_features,
-        .dynamicRendering = VK_TRUE
-    };
-
-    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-        .pNext = &dynamic_rendering_features,
-        .timelineSemaphore = VK_TRUE
-    };
-
-    VkDeviceCreateInfo device_create_info = {
+    if (vkCreateDevice(physical_device, &(VkDeviceCreateInfo){
         .sType                      = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext                      = &timeline_features,
-        .queueCreateInfoCount       = queues_create_info_itr,
-        .pQueueCreateInfos          = queues_create_infos,
-        .enabledExtensionCount      = config_required_device_extensions_count,
-        .ppEnabledExtensionNames    = config_required_device_extensions_array,
-    };
+        .pNext                      = &enabled.core,
+        .queueCreateInfoCount       = queue_infos_count,
+        .pQueueCreateInfos          = queue_infos,
+        .enabledExtensionCount      = extensions_count,
+        .ppEnabledExtensionNames    = extensions,
+    }, NULL, &hardware->device) != VK_SUCCESS) goto _fail;
 
-    VkResult result = vkCreateDevice(hardware->physical_device, &device_create_info, 0, &hardware->logical_device);
-    free(queues_priorities); if (result != VK_SUCCESS) goto _fail;
-
-    // Pull domains queue objects
-    for (uint32_t domain = 0; domain < fnd_gfx_command_domain_count; domain++) {
-        uint32_t queues_domain = domain_fallback_domain[domain];
-        uint32_t queues_count  = domain_created_queues[queues_domain];
-        uint32_t family_index  = hardware->work_group_queue_family[domain];
-        for (uint32_t work_group = 0; work_group < hardware->work_group_count[domain]; work_group++) {
-            uint32_t queue_index = work_group % queues_count;
-            vkGetDeviceQueue(hardware->logical_device, family_index, queue_index, &hardware->work_group_queue[domain][work_group]);
+    // Pull queues
+    hardware->queues = calloc(hardware->queue_count, sizeof(hardware_queue));
+    if (!hardware->queues) goto _fail;
+    for (uint32_t f = 0; f < plan.family_count; f++) {
+        for (uint32_t q = 0; q < plan.family_queues[f]; q++) {
+            hardware_queue* queue = &hardware->queues[family_offset[f] + q];
+            vkGetDeviceQueue(hardware->device, f, q, &queue->queue);
+            if (!(queue->mutex = create_mutex())) goto _fail;
         }
     }
 
-    // Pull device functions
-    #define DEVICE_FUNCTION_LOAD(name) \
-        hardware->name = (PFN_##name)vkGetDeviceProcAddr(hardware->logical_device, #name)
+    // Map work groups to queues, more work groups than queues alias round robin
+    VkQueueFamilyProperties families[HARDWARE_MAX_FAMILIES]; query_families(physical_device, families);
+    for (uint32_t d = 0; d < fnd_gfx_command_domain_count; d++) {
+        uint32_t f = hardware->domain_family[d] = plan.domain_family[d];
+        if (f == UINT32_MAX) continue;
 
-    DEVICE_FUNCTION_LOAD(vkCmdBeginRenderingKHR);
-    DEVICE_FUNCTION_LOAD(vkCmdEndRenderingKHR);
-    DEVICE_FUNCTION_LOAD(vkSignalSemaphoreKHR);
-    DEVICE_FUNCTION_LOAD(vkWaitSemaphoresKHR);
-    DEVICE_FUNCTION_LOAD(vkGetSemaphoreCounterValueKHR);
+        hardware->copy_granularity[d] = families[f].minImageTransferGranularity;
+        hardware->work_group_count[d] = info->work_groups_per_domain[d];
+        for (uint32_t g = 0; g < hardware->work_group_count[d]; g++) {
+            hardware->work_group_queue[d][g] = &hardware->queues[family_offset[f] + g % plan.family_queues[f]];
+        }
 
-    #undef DEVICE_FUNCTION_LOAD
-
-    // Pull presentation queue
-    if (info->enable_windowing) {
-        vkGetDeviceQueue(hardware->logical_device, qf_info.presentation_family, 0, &hardware->presentation_queue);
-        hardware->presentation_queue_family = qf_info.presentation_family;
+        int listed = 0;
+        for (uint32_t i = 0; i < hardware->sharing_count; i++) listed |= hardware->sharing_families[i] == f;
+        if (!listed) hardware->sharing_families[hardware->sharing_count++] = f;
     }
 
-    // Init allocators
-    if (!hardware_init_command_allocators(hardware, info)) goto _fail;
-    if (!hardware_init_memory_allocators(hardware, info))  goto _fail;
-    if (!hardware_init_shader_access(hardware, info))      goto _fail;
+    hardware->present_family = plan.present_family;
+    if (plan.present_family != UINT32_MAX) hardware->present_queue = &hardware->queues[family_offset[plan.present_family]];
 
-    // Return
+    if (!hardware_init_memory(hardware))                                      goto _fail;
+    if (!hardware_init_shader_access(hardware, info->shader_resources_limit)) goto _fail;
     return hardware;
 
 _fail: fnd_gfx_free_hardware(hardware); return NULL;
@@ -1170,734 +1259,467 @@ _fail: fnd_gfx_free_hardware(hardware); return NULL;
 
 void fnd_gfx_free_hardware(fnd_gfx_hardware* hardware) {
     if (!hardware) return;
-    hardware_free_command_allocators(hardware);
-    hardware_free_memory_allocators(hardware);
-    hardware_free_shader_access(hardware);
-    vkDestroyDevice(hardware->logical_device, 0);
+    if (hardware->device) {
+        vkDeviceWaitIdle(hardware->device);
+        for (uint32_t a = 0; a < HARDWARE_COMMAND_ALLOCATORS; a++) {
+            for (uint32_t d = 0; d < fnd_gfx_command_domain_count; d++) {
+                if (hardware->command_pools[a][d]) vkDestroyCommandPool(hardware->device, hardware->command_pools[a][d], NULL);
+            }
+        }
+        hardware_free_shader_access(hardware);
+        hardware_free_memory(hardware);
+        vkDestroyDevice(hardware->device, NULL);
+    }
+    for (uint32_t q = 0; q < hardware->queue_count && hardware->queues; q++) free_mutex(hardware->queues[q].mutex);
+    free(hardware->queues);
     free(hardware);
 }
 
-void fnd_gfx_hardware_wait_idle(fnd_gfx_hardware* hardware) {
-    vkDeviceWaitIdle(hardware->logical_device);
-}
-
-// ===========================
-// Command Allocation
-// Hardware owned and managed
-
-struct command_allocator {
-    VkCommandPool   transfer_pool;
-    VkCommandPool   compute_pool;
-    VkCommandPool   graphics_pool;
-};
-
-// No thread safe, as fnd_gfx_create_hardware is not thread safe, therefore no need
-int hardware_init_command_allocators(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info* info) {
-    hardware->command_allocators = calloc(HARDWARE_COMMANDS_ALLOCATORS_COUNT, sizeof(command_allocator));
-    if (!hardware->command_allocators) return 0;
-
-    for (size_t i = 0; i < HARDWARE_COMMANDS_ALLOCATORS_COUNT; i++) {
-        command_allocator* allocator = &hardware->command_allocators[i];
-        *allocator = (command_allocator){
-            .transfer_pool  = VK_NULL_HANDLE,
-            .compute_pool   = VK_NULL_HANDLE,
-            .graphics_pool  = VK_NULL_HANDLE
-        };
-    }
-
-    hardware->command_allocators_mutex = fnd_thr_create_mutex(&(fnd_thr_mutex_create_info){});
-    return 1;
-}
-
-// No thread safe, as fnd_gfx_free_hardware is not thread safe, therefore no need
-void hardware_free_command_allocators(fnd_gfx_hardware* hardware) {
-    for (size_t i = 0; i < HARDWARE_COMMANDS_ALLOCATORS_COUNT; i++) {
-        command_allocator* allocator = &hardware->command_allocators[i];
-        if (allocator->transfer_pool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(hardware->logical_device, allocator->transfer_pool, NULL);
-            allocator->transfer_pool = VK_NULL_HANDLE;
-        }
-        if (allocator->compute_pool  != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(hardware->logical_device, allocator->compute_pool,  NULL);
-            allocator->compute_pool = VK_NULL_HANDLE;
-        }
-        if (allocator->graphics_pool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(hardware->logical_device, allocator->graphics_pool, NULL);
-            allocator->graphics_pool = VK_NULL_HANDLE;
-        }
-    }
-    free(hardware->command_allocators);
-    fnd_thr_free_mutex(hardware->command_allocators_mutex);
-}
-
-// Thread safe operation, returns VK_NULL_HANDLE on failure
-VkCommandPool hardware_get_command_pool(fnd_gfx_hardware* hardware, fnd_gfx_command_domain requested_domain, uint8_t allocator_index) {
-    // Lock structure access
-    fnd_thr_mutex_lock(hardware->command_allocators_mutex);
-
-    // Get allocator
-    command_allocator* allocator = &hardware->command_allocators[allocator_index];
-
-    // Ensure command poll within allocator exist
-    VkCommandPool* result_source = NULL;
-    switch (requested_domain) {
-    case fnd_gfx_command_domain_transfer:  result_source = &allocator->transfer_pool;   break;
-    case fnd_gfx_command_domain_compute:   result_source = &allocator->compute_pool;    break;
-    case fnd_gfx_command_domain_graphics:  result_source = &allocator->graphics_pool;   break;
-    default: goto _finish; // Invalid domain
-    }
-
-    // If pool is not yet created do create
-    if (*result_source == VK_NULL_HANDLE) {
-        VkCommandPoolCreateInfo command_pool_create_info = {
-            .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            .queueFamilyIndex = hardware->work_group_queue_family[requested_domain],
-            .flags            = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
-        };
-
-        if (vkCreateCommandPool(hardware->logical_device, &command_pool_create_info, 0, result_source) != VK_SUCCESS) {
-            goto _finish; // failed to create pool, return
-        }
-    }
-
-_finish:
-    // Unlock access and return handle
-    fnd_thr_mutex_unlock(hardware->command_allocators_mutex);
-    if (result_source == NULL) return VK_NULL_HANDLE;
-    return *result_source;
+int fnd_gfx_hardware_wait_idle(fnd_gfx_hardware* hardware) {
+    for (uint32_t q = 0; q < hardware->queue_count; q++) fnd_thr_mutex_lock(hardware->queues[q].mutex);
+    VkResult result = vkDeviceWaitIdle(hardware->device);
+    for (uint32_t q = hardware->queue_count; q > 0; q--) fnd_thr_mutex_unlock(hardware->queues[q - 1].mutex);
+    return result == VK_SUCCESS;
 }
 
 // ===========================
 // Memory Allocation
-// Hardware owned and managed
+// Hardware owned, thread safe per (type, kind)
 
-typedef struct memory_pool {
-    VkDeviceSize            bytes;
-    fnd_par_partitioner*    partitioner;
-    VkDeviceMemory          memory;
-    struct memory_pool*     next;
-} memory_pool;
-
-struct memory_allocator {
-    fnd_thr_mutex*          mutex;          // allocator mutex
-    VkDeviceSize            minimal_size;   // typical alloc size
-    memory_pool*            first_pool;     // first memory pool
-};
-
-typedef struct memory_allocation {
-    memory_allocator*       owning_allocator;
-    memory_pool*            owning_pool;
-    fnd_par_partition*      partition;
-} memory_allocation;
-
-// No thread safe, as fnd_gfx_create_hardware is not thread safe, therefore no need
-int hardware_init_memory_allocators(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info* info) {
-    vkGetPhysicalDeviceMemoryProperties(hardware->physical_device, &hardware->memory_properties);
-    hardware->memory_allocators = calloc(hardware->memory_properties.memoryTypeCount, sizeof(memory_allocator));
-    for (size_t i = 0; i < hardware->memory_properties.memoryTypeCount; i++) {
-        hardware->memory_allocators[i].mutex = fnd_thr_create_mutex(&(fnd_thr_mutex_create_info){});
+static int hardware_init_memory(fnd_gfx_hardware* hardware) {
+    for (uint32_t t = 0; t < hardware->memory_properties.memoryTypeCount; t++) {
+        for (uint32_t k = 0; k < memory_kind_count; k++) {
+            if (!(hardware->memory_allocators[t][k].mutex = create_mutex())) return 0;
+        }
     }
     return 1;
 }
 
-// No thread safe, as fnd_gfx_free_hardware is not thread safe, therefore no need
-void hardware_free_memory_allocators(fnd_gfx_hardware* hardware) {
-    for (size_t i = 0; i < hardware->memory_properties.memoryTypeCount; i++) {
-        memory_allocator* ma = &hardware->memory_allocators[i];
-        while (ma->first_pool) {
-            memory_pool* pool = ma->first_pool; ma->first_pool = pool->next;
-            vkFreeMemory(hardware->logical_device, pool->memory, NULL);
-            fnd_par_free_partitioner(pool->partitioner);
-            free(pool);
-        }
-        fnd_thr_free_mutex(ma->mutex);
-    }
-    free(hardware->memory_allocators);
-}
-
-// driver sorts memory types from fastest to slowest
-// pick first meeting requirements
-static inline uint32_t find_memory_type(
-    const VkPhysicalDeviceMemoryProperties* properties, 
-    uint32_t                                type_filter, 
-    VkMemoryPropertyFlags                   requirements, 
-    uint32_t                                search_start
-) {
-    for (uint32_t i = search_start; i < properties->memoryTypeCount; i++) {
-        if ((type_filter & (1 << i)) && (properties->memoryTypes[i].propertyFlags & requirements) == requirements) return i;
-    }
-    return UINT32_MAX;  // failure
-}
-
-// Thread safe operation, returns non-zero at success
-int hardware_get_memory(
-    fnd_gfx_hardware* hardware, VkMemoryRequirements requirements, VkMemoryPropertyFlags properties, memory_allocation* out_alloc
-) {
-    uint32_t search_start = 0;
-
-    do {
-        // try all memory types, 
-        // starting from optimal one
-        uint32_t memory_type = find_memory_type(
-            &hardware->memory_properties, 
-            requirements.memoryTypeBits,
-            properties,
-            search_start
-        );
-
-        if (memory_type == UINT32_MAX) return 0; // failure, no suitable memory type
-        memory_allocator* ma = &hardware->memory_allocators[memory_type];
-        
-        fnd_thr_mutex_lock(ma->mutex);   // Lock allocator for this type
-
-        // Try suballocate exisiting pools
-        fnd_par_partition* partition = NULL;
-        memory_pool*   pool = ma->first_pool;
-        while (pool) {
-            partition = fnd_par_partitioner_alloc_partition(pool->partitioner, requirements.size, requirements.alignment);
-            if (partition)          break;  // succeeded to suballocate
-            if (pool->next == NULL) break;  // no next pool
-            pool = pool->next;              // advance
-        }
-
-        // If failed, try to allocate new pool
-        if (!partition) {
-            // New pool size = max(new alloc, minimal alloc size)
-            VkDeviceSize new_size = requirements.size > ma->minimal_size ? requirements.size : ma->minimal_size;
-
-            // Create pool
-            memory_pool* new_pool = calloc(1, sizeof(memory_pool));
-            if (!new_pool) goto _unlock_mutex;
-            new_pool->bytes = new_size;
-
-            // Allocate gpu memory
-            if (vkAllocateMemory(hardware->logical_device, &(VkMemoryAllocateInfo){
-                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                .memoryTypeIndex = memory_type, .allocationSize = new_size
-            }, NULL, &new_pool->memory) != VK_SUCCESS) {
-                free(new_pool); goto _unlock_mutex;
+static void hardware_free_memory(fnd_gfx_hardware* hardware) {
+    for (uint32_t t = 0; t < VK_MAX_MEMORY_TYPES; t++) {
+        for (uint32_t k = 0; k < memory_kind_count; k++) {
+            memory_allocator* allocator = &hardware->memory_allocators[t][k];
+            while (allocator->first_pool) {
+                memory_pool* pool = allocator->first_pool; allocator->first_pool = pool->next;
+                vkFreeMemory(hardware->device, pool->memory, NULL);    // implicitly unmaps
+                fnd_par_free_partitioner(pool->partitioner);
+                free(pool);
             }
-
-            // Create partitioner
-            new_pool->partitioner = fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){
-                .memory_bytes = new_size
-            }); if (!new_pool->partitioner) {
-                vkFreeMemory(hardware->logical_device, new_pool->memory, NULL);
-                free(new_pool); goto _unlock_mutex;
-            }
-
-            // Append new page back
-            if (pool) pool->next     = new_pool;
-            else      ma->first_pool = new_pool;
-
-            // Suballocate new pool
-            partition = fnd_par_partitioner_alloc_partition(new_pool->partitioner, requirements.size, requirements.alignment);
-            pool = new_pool;
+            free_mutex(allocator->mutex);
         }
-
-    _unlock_mutex:
-        fnd_thr_mutex_unlock(ma->mutex); // Unlock this allocator
-        
-        // If succeeded to suballocate
-        // return partition
-        if (partition) {
-            *out_alloc = (memory_allocation){
-                .owning_allocator = ma,
-                .owning_pool      = pool,
-                .partition        = partition
-            };
-            return 1;
-        }
-
-        // Fallback to suboptimal types
-        // Start search after this type
-        // not to enter infinite loop
-        search_start = memory_type + 1;
-    } while(1);
-
-    return 0; // no type succeeded at allocation
+    }
 }
 
-// Thread safe operation
-void hardware_free_memory(fnd_gfx_hardware* hardware, memory_allocation alloc) {
-    if (!alloc.owning_allocator) return;        // so buffer fail paths work
-    fnd_thr_mutex_lock(alloc.owning_allocator->mutex);   // lock allocator for this type
-    fnd_par_partitioner_free_partition(alloc.owning_pool->partitioner, alloc.partition);
-    fnd_thr_mutex_unlock(alloc.owning_allocator->mutex); // unlock this allocator
+static memory_pool* create_memory_pool(fnd_gfx_hardware* hardware, uint32_t type, VkDeviceSize min_bytes) {
+    VkMemoryType memory_type = hardware->memory_properties.memoryTypes[type];
+    VkDeviceSize heap_bytes  = hardware->memory_properties.memoryHeaps[memory_type.heapIndex].size;
+
+    // Pool = max(request, min(default, heap / 8)), small heaps (BAR) are not exhausted by one pool
+    VkDeviceSize bytes = heap_bytes / 8 < HARDWARE_POOL_BYTES ? heap_bytes / 8 : HARDWARE_POOL_BYTES;
+    if (bytes < min_bytes) bytes = min_bytes;
+
+    memory_pool* pool = calloc(1, sizeof(memory_pool));
+    if (!pool) return NULL;
+
+    if (vkAllocateMemory(hardware->device, &(VkMemoryAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = type
+    }, NULL, &pool->memory) != VK_SUCCESS) goto _fail;
+
+    if (memory_type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        if (vkMapMemory(hardware->device, pool->memory, 0, VK_WHOLE_SIZE, 0, &pool->mapped) != VK_SUCCESS) goto _fail;
+    }
+
+    pool->partitioner = fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){.memory_bytes = bytes});
+    if (!pool->partitioner) goto _fail;
+    return pool;
+
+_fail:
+    if (pool->memory) vkFreeMemory(hardware->device, pool->memory, NULL);
+    free(pool); return NULL;
+}
+
+static int allocate_from_type(fnd_gfx_hardware* hardware, uint32_t type, memory_kind kind, VkMemoryRequirements requirements, memory_allocation* out) {
+    memory_allocator*  allocator = &hardware->memory_allocators[type][kind];
+    fnd_par_partition* partition = NULL;
+    memory_pool*       pool      = NULL;
+
+    fnd_thr_mutex_lock(allocator->mutex);
+
+    for (pool = allocator->first_pool; pool; pool = pool->next) {
+        partition = fnd_par_partitioner_alloc_partition(pool->partitioner, requirements.size, requirements.alignment);
+        if (partition) break;
+    }
+
+    if (!partition && (pool = create_memory_pool(hardware, type, requirements.size))) {
+        partition = fnd_par_partitioner_alloc_partition(pool->partitioner, requirements.size, requirements.alignment);
+        pool->next = allocator->first_pool; allocator->first_pool = pool;
+    }
+
+    fnd_thr_mutex_unlock(allocator->mutex);
+
+    if (!partition) return 0;
+    *out = (memory_allocation){
+        .allocator  = allocator,
+        .pool       = pool,
+        .partition  = partition,
+        .offset     = fnd_par_partition_query_offset(partition),
+    };
+    return 1;
+}
+
+// Tries types with required | preferred flags, then with required flags only
+static int hardware_alloc_memory(
+    fnd_gfx_hardware* hardware, VkMemoryRequirements requirements, memory_kind kind,
+    VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, memory_allocation* out
+) {
+    const VkPhysicalDeviceMemoryProperties* properties = &hardware->memory_properties;
+    for (int pass = 0; pass < 2; pass++) {
+        VkMemoryPropertyFlags flags = pass == 0 ? required | preferred : required;
+        for (uint32_t t = 0; t < properties->memoryTypeCount; t++) {
+            VkMemoryPropertyFlags type_flags = properties->memoryTypes[t].propertyFlags;
+            if (!(requirements.memoryTypeBits & (1u << t)))                     continue;
+            if ((type_flags & flags) != flags)                                  continue;
+            if (pass == 1 && (type_flags & preferred) == preferred)             continue; // tried in pass 0
+            if (allocate_from_type(hardware, t, kind, requirements, out))       return 1;
+        }
+    }
+    return 0;
+}
+
+static void hardware_release_memory(memory_allocation* allocation) {
+    if (!allocation->allocator) return;
+    fnd_thr_mutex_lock(allocation->allocator->mutex);
+    fnd_par_partitioner_free_partition(allocation->pool->partitioner, allocation->partition);
+    fnd_thr_mutex_unlock(allocation->allocator->mutex);
+    *allocation = (memory_allocation){0};
 }
 
 // ===========================
 // Shader Access
-// Hardware owned and managed
+// Hardware owned, thread safe
 
-VkDescriptorType fnd_gfx_resource_type_to_vk_descriptor_type(fnd_gfx_resource_type type) {
-    switch (type) {
-    case fnd_gfx_resource_type_uniform_buffer:  return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    case fnd_gfx_resource_type_storage_buffer:  return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    case fnd_gfx_resource_type_sampled_texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    case fnd_gfx_resource_type_storage_texture: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    case fnd_gfx_resource_type_sampler:         return VK_DESCRIPTOR_TYPE_SAMPLER;
-    default: assert(0 && "Invalid fnd_gfx_resource_type!");
-    } return 0;
-}
+static int hardware_init_shader_access(fnd_gfx_hardware* hardware, const uint32_t limit[fnd_gfx_resource_type_count]) {
+    VkDescriptorSetLayoutBinding    bindings[fnd_gfx_resource_type_count];
+    VkDescriptorBindingFlags        flags   [fnd_gfx_resource_type_count];
+    VkDescriptorPoolSize            sizes   [fnd_gfx_resource_type_count];
+    uint32_t                        sizes_count = 0, total = 0;
 
-struct bindless_allocator {
-    fnd_thr_mutex*  mutex;            // allocator mutex
-    uint32_t        free_capacity;    // count of slots
-    uint32_t        free_count;       // stack elements count
-    uint32_t*       free_stack;       // stack of freed indices
-};
-
-// No thread safe, as fnd_gfx_create_hardware is not thread safe, therefore no need
-int hardware_init_shader_access(fnd_gfx_hardware* hardware, const fnd_gfx_hardware_create_info* info) {
-    VkDescriptorBindingFlags binding_flags[fnd_gfx_resource_type_count];
-
-    VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount   = fnd_gfx_resource_type_count,
-        .pBindingFlags  = binding_flags
-    };
-
-    VkDescriptorSetLayoutBinding* bindings = malloc(fnd_gfx_resource_type_count * sizeof(VkDescriptorSetLayoutBinding));
     for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
-        binding_flags[type] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-        bindings[type]      = (VkDescriptorSetLayoutBinding){
+        flags[type]    = !limit[type] ? 0                                       // unused, its features may be off
+                       : VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+                       | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+                       | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+        bindings[type] = (VkDescriptorSetLayoutBinding){
             .binding            = type,
-            .descriptorCount    = info->shader_resources_limit[type],
-            .descriptorType     = fnd_gfx_resource_type_to_vk_descriptor_type(type),
-            .stageFlags         = VK_SHADER_STAGE_ALL
+            .descriptorType     = vk_descriptor_types[type],
+            .descriptorCount    = limit[type],
+            .stageFlags         = VK_SHADER_STAGE_ALL,
         };
+        if (limit[type]) sizes[sizes_count++] = (VkDescriptorPoolSize){vk_descriptor_types[type], limit[type]};
+        hardware->bindless_free_offset[type] = total;
+        hardware->bindless_free_count [type] = limit[type];
+        total += limit[type];
     }
-    
-    if (vkCreateDescriptorSetLayout(hardware->logical_device, &(VkDescriptorSetLayoutCreateInfo){
+
+    if (vkCreateDescriptorSetLayout(hardware->device, &(VkDescriptorSetLayoutCreateInfo){
         .sType          = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .pNext          = &binding_flags_info,
+        .pNext          = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+            .sType          = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            .bindingCount   = fnd_gfx_resource_type_count,
+            .pBindingFlags  = flags,
+        },
         .flags          = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
         .bindingCount   = fnd_gfx_resource_type_count,
-        .pBindings      = bindings
-    }, NULL, &hardware->bindless_descriptor_layout) != VK_SUCCESS) {
-        free(bindings); return 0;
-    } free(bindings);
+        .pBindings      = bindings,
+    }, NULL, &hardware->descriptor_layout) != VK_SUCCESS) return 0;
 
-    uint32_t sizes_count = 0;
-    VkDescriptorPoolSize* sizes = malloc(fnd_gfx_resource_type_count * sizeof(VkDescriptorPoolSize));
-    for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
-        if (info->shader_resources_limit[type] == 0) continue; // due to spec
-        sizes[sizes_count++] = (VkDescriptorPoolSize){
-            .descriptorCount    = info->shader_resources_limit[type],
-            .type               = fnd_gfx_resource_type_to_vk_descriptor_type(type)
-        };
-    }
+    if (vkCreatePipelineLayout(hardware->device, &(VkPipelineLayoutCreateInfo){
+        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount         = 1,
+        .pSetLayouts            = &hardware->descriptor_layout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges    = &(VkPushConstantRange){VK_SHADER_STAGE_ALL, 0, FND_GFX_MAX_CONSTANTS_BYTES},
+    }, NULL, &hardware->pipeline_layout) != VK_SUCCESS) return 0;
 
-    if (vkCreateDescriptorPool(hardware->logical_device, &(VkDescriptorPoolCreateInfo){
+    if (!(hardware->bindless_mutex = create_mutex())) return 0;
+    if (total == 0) return 1; // no shader resources, no set
+
+    if (vkCreateDescriptorPool(hardware->device, &(VkDescriptorPoolCreateInfo){
         .sType          = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .flags          = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
         .maxSets        = 1,
         .poolSizeCount  = sizes_count,
-        .pPoolSizes     = sizes
-    }, NULL, &hardware->bindless_descriptor_pool) != VK_SUCCESS) {
-        free(sizes); return 0;
-    } free(sizes);
+        .pPoolSizes     = sizes,
+    }, NULL, &hardware->descriptor_pool) != VK_SUCCESS) return 0;
 
-    if (vkAllocateDescriptorSets(hardware->logical_device, &(VkDescriptorSetAllocateInfo){
+    if (vkAllocateDescriptorSets(hardware->device, &(VkDescriptorSetAllocateInfo){
         .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool     = hardware->descriptor_pool,
         .descriptorSetCount = 1,
-        .descriptorPool     = hardware->bindless_descriptor_pool,
-        .pSetLayouts        = &hardware->bindless_descriptor_layout,
-    }, &hardware->bindless_descriptor) != VK_SUCCESS) return 0;
-    
-    hardware->bindless_allocators = calloc(fnd_gfx_resource_type_count, sizeof(bindless_allocator));
-    if (!hardware->bindless_allocators) return 0;
-    for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
-        bindless_allocator* ba = &hardware->bindless_allocators[type];
-        uint32_t cap = info->shader_resources_limit[type];
-        *ba = (bindless_allocator){
-            .mutex          = fnd_thr_create_mutex(&(fnd_thr_mutex_create_info){}),
-            .free_capacity  = cap,
-            .free_count     = cap,
-            .free_stack     = malloc(cap * sizeof(uint32_t))
-        };
-        for (uint32_t i = 0; i < cap; i++) ba->free_stack[i] = i;
-    }
+        .pSetLayouts        = &hardware->descriptor_layout,
+    }, &hardware->descriptor_set) != VK_SUCCESS) return 0;
 
+    // Stacks pop lowest index first
+    if (!(hardware->bindless_free = malloc(total * sizeof(uint32_t)))) return 0;
+    for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
+        uint32_t* stack = hardware->bindless_free + hardware->bindless_free_offset[type];
+        for (uint32_t i = 0; i < limit[type]; i++) stack[i] = limit[type] - 1 - i;
+    }
     return 1;
 }
 
-void hardware_free_shader_access(fnd_gfx_hardware* hardware) {
-    vkDestroyDescriptorSetLayout(hardware->logical_device, hardware->bindless_descriptor_layout, NULL);
-    vkDestroyDescriptorPool(hardware->logical_device, hardware->bindless_descriptor_pool, NULL);
-    for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
-        fnd_thr_free_mutex(hardware->bindless_allocators[type].mutex);
-        free(hardware->bindless_allocators[type].free_stack);
-    }
-    free(hardware->bindless_allocators);
+static void hardware_free_shader_access(fnd_gfx_hardware* hardware) {
+    vkDestroyDescriptorPool     (hardware->device, hardware->descriptor_pool,   NULL);
+    vkDestroyPipelineLayout     (hardware->device, hardware->pipeline_layout,   NULL);
+    vkDestroyDescriptorSetLayout(hardware->device, hardware->descriptor_layout, NULL);
+    free_mutex(hardware->bindless_mutex);
+    free(hardware->bindless_free);
 }
 
-typedef struct resource_bind_cache {
-    uint32_t bind_mask;                             // bit[resource type index] -> whether was bound
-    uint32_t indices[fnd_gfx_resource_type_count];  // bind index
-} resource_bind_cache;
+static uint32_t hardware_bind(
+    fnd_gfx_hardware* hardware, bind_cache* cache, fnd_gfx_resource_type type,
+    const VkDescriptorBufferInfo* buffer_info, const VkDescriptorImageInfo* image_info
+) {
+    uint32_t index = FND_GFX_INVALID_INDEX;
+    fnd_thr_mutex_lock(hardware->bindless_mutex);
 
-resource_bind_cache* get_buffer_resource_bind_cache (fnd_gfx_buffer*  buffer);
-resource_bind_cache* get_texture_resource_bind_cache(fnd_gfx_texture* texture);
-resource_bind_cache* get_sampler_resource_bind_cache(fnd_gfx_sampler* sampler);
+    if (cache->mask & (1u << type)) {
+        index = cache->indices[type];
+    }
+    else if (hardware->bindless_free_count[type]) {
+        index = hardware->bindless_free[hardware->bindless_free_offset[type] + --hardware->bindless_free_count[type]];
 
-VkBuffer    get_native_buffer_handle (fnd_gfx_buffer*  buffer);
-VkImageView get_native_texture_handle(fnd_gfx_texture* texture);
-VkSampler   get_native_sampler_handle(fnd_gfx_sampler* sampler);
+        // Write before publishing index, set writes need external synchronization
+        vkUpdateDescriptorSets(hardware->device, 1, &(VkWriteDescriptorSet){
+            .sType              = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet             = hardware->descriptor_set,
+            .dstBinding         = type,
+            .dstArrayElement    = index,
+            .descriptorCount    = 1,
+            .descriptorType     = vk_descriptor_types[type],
+            .pBufferInfo        = buffer_info,
+            .pImageInfo         = image_info,
+        }, 0, NULL);
 
-// Thread safe operation
-uint32_t fnd_gfx_shader_resource_bind(fnd_gfx_hardware* hardware, fnd_gfx_resource_type type, void* resource, int* success) {
-    bindless_allocator*  ba = &hardware->bindless_allocators[type];
-    resource_bind_cache* bc;
-    switch (type) {
-        case fnd_gfx_resource_type_uniform_buffer: case fnd_gfx_resource_type_storage_buffer: {
-            bc = get_buffer_resource_bind_cache(resource);
-        } break;
-        case fnd_gfx_resource_type_sampled_texture: case fnd_gfx_resource_type_storage_texture: {
-            bc = get_texture_resource_bind_cache(resource);
-        } break;
-        case fnd_gfx_resource_type_sampler: {
-            bc = get_sampler_resource_bind_cache(resource);
-        } break;
-        default: assert(0 && "Invalid fnd_gfx_resource_type!");
+        cache->indices[type] = index;
+        cache->mask |= 1u << type;
     }
 
-    // Was bound
-    if ((bc->bind_mask >> type) & 1U) {
-        return bc->indices[type];
-    }
-
-    // Find and take free index
-    fnd_thr_mutex_lock(ba->mutex);
-
-    // Check again if bound
-    // May happen if two threds try to bind the same resource for the first time
-    if ((bc->bind_mask >> type) & 1U) {
-        fnd_thr_mutex_unlock(ba->mutex); return bc->indices[type];
-    }
-
-    // Failed to allocate index
-    if (ba->free_count == 0) {
-        fnd_thr_mutex_unlock(ba->mutex); *success &= 0; return 0; // Arbitrary
-    }
-
-    // Obtain index
-    uint32_t idx = ba->free_stack[ba->free_count - 1];
-    ba->free_count--;
-
-    // Assign bind index
-    bc->indices[type] = idx;
-    bc->bind_mask |= (1U << type);
-
-    fnd_thr_mutex_unlock(ba->mutex);
-    
-    // Resouce Info
-    VkDescriptorBufferInfo  buffer_info;
-    VkDescriptorImageInfo   image_info;
-
-    VkDescriptorBufferInfo* buffer_info_ptr = NULL;
-    VkDescriptorImageInfo*  image_info_ptr  = NULL;
-
-    switch (type) {
-    case fnd_gfx_resource_type_uniform_buffer: case fnd_gfx_resource_type_storage_buffer:{
-        fnd_gfx_buffer* buffer_resource = resource;
-        buffer_info = (VkDescriptorBufferInfo){
-            .buffer = get_native_buffer_handle(buffer_resource),
-            .offset = 0,
-            .range  = VK_WHOLE_SIZE
-        };
-        buffer_info_ptr = &buffer_info;   
-    } break;
-    case fnd_gfx_resource_type_sampled_texture: case fnd_gfx_resource_type_storage_texture: {
-        fnd_gfx_texture* texture_resource = resource;
-        image_info = (VkDescriptorImageInfo){
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .imageView   = get_native_texture_handle(texture_resource),
-            .sampler     = VK_NULL_HANDLE
-        };
-        image_info_ptr = &image_info;
-    } break;
-    case fnd_gfx_resource_type_sampler: {
-        fnd_gfx_sampler* sampler_resource = resource;
-        image_info = (VkDescriptorImageInfo){
-            .imageLayout = 0,
-            .imageView   = VK_NULL_HANDLE,
-            .sampler     = get_native_sampler_handle(sampler_resource)
-        };
-        image_info_ptr = &image_info;
-    } break;
-    }
-
-    // Write GPU
-    vkUpdateDescriptorSets(hardware->logical_device, 1, &(VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet             = hardware->bindless_descriptor,
-        .dstBinding         = type,
-        .dstArrayElement    = idx,
-        .descriptorType     = fnd_gfx_resource_type_to_vk_descriptor_type(type),
-        .descriptorCount    = 1,
-        .pBufferInfo        = buffer_info_ptr,
-        .pImageInfo         = image_info_ptr,
-        .pTexelBufferView   = NULL
-    }, 0, NULL);
-    
-    *success &= 1;
-    return idx;
+    fnd_thr_mutex_unlock(hardware->bindless_mutex);
+    return index;
 }
 
-// Thread safe operation
-void shader_resource_unbind(fnd_gfx_hardware* hardware, resource_bind_cache* bc) {
+static void hardware_unbind(fnd_gfx_hardware* hardware, bind_cache* cache) {
+    if (!cache->mask) return;
+    fnd_thr_mutex_lock(hardware->bindless_mutex);
     for (uint32_t type = 0; type < fnd_gfx_resource_type_count; type++) {
-        bindless_allocator* ba = &hardware->bindless_allocators[type];
-        if (!((bc->bind_mask >> type) & 1U)) continue; // Was not bound
-
-        // Release index
-        fnd_thr_mutex_lock(ba->mutex);
-        ba->free_stack[ba->free_count++] = bc->indices[type];
-        fnd_thr_mutex_unlock(ba->mutex);
+        if (!(cache->mask & (1u << type))) continue;
+        hardware->bindless_free[hardware->bindless_free_offset[type] + hardware->bindless_free_count[type]++] = cache->indices[type];
     }
+    cache->mask = 0;
+    fnd_thr_mutex_unlock(hardware->bindless_mutex);
 }
 
 // ===========================
 // Timeline
 
 struct fnd_gfx_timeline {
-    fnd_gfx_hardware*   owning_hardware;
-    VkSemaphore     timeline_semaphore;
+    fnd_gfx_hardware*   hardware;
+    VkSemaphore         semaphore;
 };
 
 fnd_gfx_timeline* fnd_gfx_create_timeline(fnd_gfx_hardware* hardware, const fnd_gfx_timeline_create_info* info) {
     fnd_gfx_timeline* timeline = malloc(sizeof(fnd_gfx_timeline));
-    if (!timeline) return NULL; *timeline = (fnd_gfx_timeline){.owning_hardware = hardware};
+    if (!timeline) return NULL;
+    *timeline = (fnd_gfx_timeline){.hardware = hardware};
 
-    VkSemaphoreTypeCreateInfoKHR type_info = {
-        .sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR,
-        .pNext         = NULL,
-        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-        .initialValue  = info->initial_value,
-    };
-
-    if (vkCreateSemaphore(hardware->logical_device, &(VkSemaphoreCreateInfo){
+    if (vkCreateSemaphore(hardware->device, &(VkSemaphoreCreateInfo){
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        .pNext = &type_info,
-        .flags = 0,
-    }, NULL, &timeline->timeline_semaphore) != VK_SUCCESS) goto _fail;
+        .pNext = &(VkSemaphoreTypeCreateInfo){
+            .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType  = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue   = info->initial_value,
+        },
+    }, NULL, &timeline->semaphore) != VK_SUCCESS) { free(timeline); return NULL; }
 
     return timeline;
-_fail: fnd_gfx_free_timeline(timeline); return NULL;
 }
 
 void fnd_gfx_free_timeline(fnd_gfx_timeline* timeline) {
     if (!timeline) return;
-    vkDestroySemaphore(timeline->owning_hardware->logical_device, timeline->timeline_semaphore, NULL);
+    vkDestroySemaphore(timeline->hardware->device, timeline->semaphore, NULL);
     free(timeline);
 }
 
-void fnd_gfx_timeline_signal(fnd_gfx_timeline* timeline, uint64_t value) {
-    timeline->owning_hardware->vkSignalSemaphoreKHR(timeline->owning_hardware->logical_device, &(VkSemaphoreSignalInfoKHR){
-        .sType      = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO_KHR,
-        .semaphore  = timeline->timeline_semaphore,
-        .value      = value
-    });
+int fnd_gfx_timeline_signal(fnd_gfx_timeline* timeline, uint64_t value) {
+    return vkSignalSemaphore(timeline->hardware->device, &(VkSemaphoreSignalInfo){
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline->semaphore, .value = value
+    }) == VK_SUCCESS;
 }
 
-void fnd_gfx_timeline_wait(fnd_gfx_timeline* timeline, uint64_t value) {
-    timeline->owning_hardware->vkWaitSemaphoresKHR(timeline->owning_hardware->logical_device, &(VkSemaphoreWaitInfoKHR){
-        .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
-        .flags          = 0,
+int fnd_gfx_timeline_wait(fnd_gfx_timeline* timeline, uint64_t value) {
+    return vkWaitSemaphores(timeline->hardware->device, &(VkSemaphoreWaitInfo){
+        .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .semaphoreCount = 1,
-        .pSemaphores    = &timeline->timeline_semaphore,
+        .pSemaphores    = &timeline->semaphore,
         .pValues        = &value,
-    }, UINT64_MAX);
+    }, UINT64_MAX) == VK_SUCCESS;
 }
 
-int fnd_gfx_timeline_is_after(fnd_gfx_timeline* timeline, uint64_t value) {
-    return fnd_gfx_timeline_get_value(timeline) >= value;
+int fnd_gfx_timeline_query_value(fnd_gfx_timeline* timeline, uint64_t* value) {
+    return vkGetSemaphoreCounterValue(timeline->hardware->device, timeline->semaphore, value) == VK_SUCCESS;
 }
 
-uint64_t fnd_gfx_timeline_get_value(fnd_gfx_timeline* timeline) {
-    uint64_t value = 0;
-    if (timeline->owning_hardware->vkGetSemaphoreCounterValueKHR(
-        timeline->owning_hardware->logical_device, timeline->timeline_semaphore, &value
-    ) != VK_SUCCESS) return 0;
-    return value;
+static void timeline_submit_infos(VkSemaphoreSubmitInfo* out, uint32_t count, fnd_gfx_timeline* const* timelines, const uint64_t* values) {
+    for (uint32_t i = 0; i < count; i++) out[i] = (VkSemaphoreSubmitInfo){
+        .sType      = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore  = timelines[i]->semaphore,
+        .value      = values[i],
+        .stageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
 }
 
 // ===========================
 // Command List
 
-// Command list recording target
-static fnd_thr_thread_local fnd_gfx_commands* recording_state_commands = NULL;
-
 struct fnd_gfx_commands {
-    fnd_gfx_hardware*       owning_hardware;
-    VkCommandPool       owning_pool;
-    uint8_t             allocator_index;
-    fnd_gfx_command_domain  command_domain;
-    VkCommandBuffer     command_buffer;
+    fnd_gfx_hardware*       hardware;
+    VkCommandBuffer         buffer;
+    fnd_gfx_command_domain  domain;
+    uint8_t                 aindex;
 };
 
+// Pool slot (aindex, domain) is externally synchronized by contract
+static VkCommandPool hardware_command_pool(fnd_gfx_hardware* hardware, fnd_gfx_command_domain domain, uint8_t aindex) {
+    VkCommandPool* pool = &hardware->command_pools[aindex][domain];
+    if (*pool == VK_NULL_HANDLE && vkCreateCommandPool(hardware->device, &(VkCommandPoolCreateInfo){
+        .sType              = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags              = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex   = hardware->domain_family[domain],
+    }, NULL, pool) != VK_SUCCESS) *pool = VK_NULL_HANDLE;
+    return *pool;
+}
+
 fnd_gfx_commands* fnd_gfx_create_commands(fnd_gfx_hardware* hardware, const fnd_gfx_commands_create_info* info) {
-    fnd_gfx_commands* list = NULL;
+    assert(info->record && "Command list needs recorder!");
+    fnd_gfx_commands* list = info->parent;
 
-    // If no parent to reuse, create new list
-    if (!info->parent) {
-        list = calloc(1, sizeof(fnd_gfx_commands));
-        if (!list) return NULL;
-
-        VkCommandPool pool = hardware_get_command_pool(hardware, info->domain, info->aindex);
-        if (pool == VK_NULL_HANDLE) {
-            free(list); return NULL;
+    if (list) {
+        // Reuse parent, it must come from the same allocator
+        if (list->hardware != hardware || list->domain != info->domain || list->aindex != info->aindex) {
+            assert(0 && "Parent of different hardware, domain or allocator!");
+            goto _fail;
         }
+    }
+    else {
+        if (info->domain >= fnd_gfx_command_domain_count || hardware->domain_family[info->domain] == UINT32_MAX) return NULL;
+        VkCommandPool pool = hardware_command_pool(hardware, info->domain, info->aindex);
+        if (!pool) return NULL;
 
-        VkCommandBufferAllocateInfo allocation_info = {
+        list = malloc(sizeof(fnd_gfx_commands)); if (!list) return NULL;
+        *list = (fnd_gfx_commands){.hardware = hardware, .domain = info->domain, .aindex = info->aindex};
+
+        if (vkAllocateCommandBuffers(hardware->device, &(VkCommandBufferAllocateInfo){
             .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool        = pool,
             .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1
-        };
-
-        if (vkAllocateCommandBuffers(hardware->logical_device, &allocation_info, &list->command_buffer) != VK_SUCCESS) {
-            free(list); return NULL;
-        }
-
-        *list = (fnd_gfx_commands){
-            .owning_hardware = hardware,
-            .owning_pool     = pool,
-            .allocator_index = info->aindex,
-            .command_domain  = info->domain,
-            .command_buffer  = list->command_buffer,
-        };
-    }
-    // Reuse parent object
-    else {
-        list = info->parent;
+            .commandBufferCount = 1,
+        }, &list->buffer) != VK_SUCCESS) { free(list); return NULL; }
     }
 
-    // Record Command List
-    if (vkResetCommandBuffer(
-        list->command_buffer, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) != VK_SUCCESS
-    ) goto _fail;   // failed to reset, no recording can be made
+    // Begin implicitly resets, lists may be submitted again while pending
+    if (vkBeginCommandBuffer(list->buffer, &(VkCommandBufferBeginInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+    }) != VK_SUCCESS) goto _fail;
 
-    if (vkBeginCommandBuffer(list->command_buffer, &(VkCommandBufferBeginInfo){
-        .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags              = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
-        .pInheritanceInfo   = 0
-    }) != VK_SUCCESS) goto _fail; // failed to begin recording command buffer
+    // Bindless set stays bound, all pipelines share one layout
+    if (list->domain == fnd_gfx_command_domain_graphics && hardware->descriptor_set) {
+        vkCmdBindDescriptorSets(
+            list->buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, hardware->pipeline_layout,
+            0, 1, &hardware->descriptor_set, 0, NULL
+        );
+    }
 
-    recording_state_commands = list;
-    info->record(info->params);
-    recording_state_commands = NULL;
+    info->record(list, info->params);
 
-    if (vkEndCommandBuffer(list->command_buffer) != VK_SUCCESS) goto _fail; // failed to record command buffer
-    return list;    // Return List
+    if (vkEndCommandBuffer(list->buffer) != VK_SUCCESS) goto _fail;
+    return list;
 
 _fail: fnd_gfx_free_commands(list); return NULL;
 }
 
 void fnd_gfx_free_commands(fnd_gfx_commands* list) {
     if (!list) return;
-    vkFreeCommandBuffers(
-        list->owning_hardware->logical_device,
-        list->owning_pool, 1, &list->command_buffer
-    );
+    vkFreeCommandBuffers(list->hardware->device, list->hardware->command_pools[list->aindex][list->domain], 1, &list->buffer);
     free(list);
 }
 
-void fnd_gfx_commands_submit(uint32_t count, fnd_gfx_commands** lists, const fnd_gfx_submit_info* info) {
-    if (count == 0) return;
+int fnd_gfx_commands_submit(uint32_t count, fnd_gfx_commands* const* lists, const fnd_gfx_submit_info* info) {
+    if (count == 0 || count > FND_GFX_MAX_SUBMIT_ITEMS) return 0;
+    if (info->wait_count > FND_GFX_MAX_SUBMIT_ITEMS || info->signal_count > FND_GFX_MAX_SUBMIT_ITEMS) return 0;
 
-    VkQueue queue = lists[0]->owning_hardware->work_group_queue[lists[0]->command_domain][info->domain_work_group];
-    if (queue == VK_NULL_HANDLE) return;
+    fnd_gfx_hardware*      hardware = lists[0]->hardware;
+    fnd_gfx_command_domain domain   = lists[0]->domain;
+    if (info->work_group >= hardware->work_group_count[domain]) return 0;
 
-    VkCommandBuffer* command_buffers = malloc(count * sizeof(VkCommandBuffer));
+    VkCommandBufferSubmitInfo buffers[FND_GFX_MAX_SUBMIT_ITEMS];
     for (uint32_t i = 0; i < count; i++) {
-        command_buffers[i] = lists[i]->command_buffer;
+        if (lists[i]->hardware != hardware || lists[i]->domain != domain) return 0;
+        buffers[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = lists[i]->buffer};
     }
 
-    VkSemaphore*            wait_semaphores  = NULL;
-    VkPipelineStageFlags*   wait_stages      = NULL;
-    if (info->wait_count > 0) {
-        wait_semaphores = malloc(info->wait_count * sizeof(VkSemaphore));
-        wait_stages     = malloc(info->wait_count * sizeof(VkPipelineStageFlags));
-        for (uint32_t i = 0; i < info->wait_count; i++) {
-            wait_semaphores[i] = info->wait_timelines[i]->timeline_semaphore;
-            wait_stages[i]     = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        }
-    }
+    VkSemaphoreSubmitInfo waits  [FND_GFX_MAX_SUBMIT_ITEMS];
+    VkSemaphoreSubmitInfo signals[FND_GFX_MAX_SUBMIT_ITEMS];
+    timeline_submit_infos(waits,   info->wait_count,   info->wait_timelines,   info->wait_values);
+    timeline_submit_infos(signals, info->signal_count, info->signal_timelines, info->signal_values);
 
-    VkSemaphore* signal_semaphores = NULL;
-    if (info->signal_count > 0) {
-        signal_semaphores = malloc(info->signal_count * sizeof(VkSemaphore));
-        for (uint32_t i = 0; i < info->signal_count; i++) {
-            signal_semaphores[i] = info->signal_timelines[i]->timeline_semaphore;
-        }
-    }
-
-    VkTimelineSemaphoreSubmitInfoKHR timeline_info = {
-        .sType                      = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-        .waitSemaphoreValueCount    = info->wait_count,
-        .pWaitSemaphoreValues       = info->wait_values,
-        .signalSemaphoreValueCount  = info->signal_count,
-        .pSignalSemaphoreValues     = info->signal_values,
-    };
-
-    VkSubmitInfo submit_info = {
-        .sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .pNext                  = &timeline_info,
-        .commandBufferCount     = count,
-        .pCommandBuffers        = command_buffers,
-        .waitSemaphoreCount     = info->wait_count,
-        .pWaitSemaphores        = wait_semaphores,
-        .pWaitDstStageMask      = wait_stages,
-        .signalSemaphoreCount   = info->signal_count,
-        .pSignalSemaphores      = signal_semaphores,
-    };
-
-    vkQueueSubmit(queue, 1, &submit_info, VK_NULL_HANDLE);
-
-    free(command_buffers);  free(wait_semaphores);
-    free(wait_stages);      free(signal_semaphores);
+    return queue_submit(hardware->work_group_queue[domain][info->work_group], &(VkSubmitInfo2){
+        .sType                      = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount     = info->wait_count,
+        .pWaitSemaphoreInfos        = waits,
+        .commandBufferInfoCount     = count,
+        .pCommandBufferInfos        = buffers,
+        .signalSemaphoreInfoCount   = info->signal_count,
+        .pSignalSemaphoreInfos      = signals,
+    });
 }
 
 // ===========================
 // Staging
 
 struct fnd_gfx_staging {
-    fnd_gfx_hardware*       owning_hardware;
+    fnd_gfx_hardware*   hardware;
     memory_allocation   allocation;
     VkBuffer            buffer;
+    uint64_t            bytes;
 };
 
 fnd_gfx_staging* fnd_gfx_create_staging(fnd_gfx_hardware* hardware, const fnd_gfx_staging_create_info* info) {
+    if (info->bytes == 0) return NULL;
     fnd_gfx_staging* staging = calloc(1, sizeof(fnd_gfx_staging));
-    if (!staging) goto _fail;
+    if (!staging) return NULL;
+    *staging = (fnd_gfx_staging){.hardware = hardware, .bytes = info->bytes};
 
-    *staging = (fnd_gfx_staging){
-        .owning_hardware = hardware
-    };
+    if (vkCreateBuffer(hardware->device, &(VkBufferCreateInfo){
+        .sType                  = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size                   = info->bytes,
+        .usage                  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode            = hardware_sharing_mode(hardware),
+        .queueFamilyIndexCount  = hardware->sharing_count,
+        .pQueueFamilyIndices    = hardware->sharing_families,
+    }, NULL, &staging->buffer) != VK_SUCCESS) goto _fail;
 
-    if (vkCreateBuffer(hardware->logical_device, &(VkBufferCreateInfo){
-        .sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size        = info->bytes,
-        .usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE
-    }, 0, &staging->buffer) != VK_SUCCESS) goto _fail;
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(hardware->device, staging->buffer, &requirements);
 
-    VkMemoryRequirements memory_requirements;
-    vkGetBufferMemoryRequirements(hardware->logical_device, staging->buffer, &memory_requirements);
-
-    if (!hardware_get_memory(
-        hardware, memory_requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging->allocation
+    if (!hardware_alloc_memory(
+        hardware, requirements, memory_kind_linear,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        &staging->allocation
     )) goto _fail;
 
-    if (vkBindBufferMemory(
-        hardware->logical_device, staging->buffer,
-        staging->allocation.owning_pool->memory,
-        fnd_par_partition_query_offset(staging->allocation.partition)
-    ) != VK_SUCCESS) goto _fail;
-
+    if (vkBindBufferMemory(hardware->device, staging->buffer, staging->allocation.pool->memory, staging->allocation.offset) != VK_SUCCESS) goto _fail;
     return staging;
 
 _fail: fnd_gfx_free_staging(staging); return NULL;
@@ -1905,237 +1727,241 @@ _fail: fnd_gfx_free_staging(staging); return NULL;
 
 void fnd_gfx_free_staging(fnd_gfx_staging* staging) {
     if (!staging) return;
-    vkDestroyBuffer(staging->owning_hardware->logical_device, staging->buffer, 0);
-    hardware_free_memory(staging->owning_hardware, staging->allocation);
+    vkDestroyBuffer(staging->hardware->device, staging->buffer, NULL);
+    hardware_release_memory(&staging->allocation);
     free(staging);
 }
 
-void* fnd_gfx_staging_map(fnd_gfx_staging* memory, uint64_t region_offset, uint64_t region_size) {
-    void* data; if (vkMapMemory(
-        memory->owning_hardware->logical_device, 
-        memory->allocation.owning_pool->memory, region_offset, region_size, 0, &data
-    ) != VK_SUCCESS) return 0x0;
-    return data;
-}
-
-void fnd_gfx_staging_unmap(fnd_gfx_staging* memory) {
-    vkUnmapMemory(memory->owning_hardware->logical_device, memory->allocation.owning_pool->memory);
+void* fnd_gfx_staging_query_pointer(fnd_gfx_staging* staging) {
+    return (char*)staging->allocation.pool->mapped + staging->allocation.offset;
 }
 
 // ===========================
 // Buffer
 
-static inline VkBufferUsageFlags fnd_gfx_memory_access_to_vk_buffer_usage(fnd_gfx_memory_access access) {
-    switch (access) {
-    case fnd_gfx_memory_access_rendering_internal:      return 0;
-    case fnd_gfx_memory_access_staging_read:            return VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    case fnd_gfx_memory_access_staging_write:           return VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    case fnd_gfx_memory_access_staging_read_and_write:  return VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    default: assert(0 && "Invalid fnd_gfx_memory_access!");
-    } return 0;
-}
-
-static inline VkBufferUsageFlags fnd_gfx_buffer_usage_to_vk_buffer_usage(fnd_gfx_buffer_usage usage) {
-    switch (usage) {
-        case fnd_gfx_buffer_usage_uniform:  return VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        case fnd_gfx_buffer_usage_storage:  return VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        default: assert(0 && "invalid fnd_gfx_buffer_usage");
-    } return 0;
-}
-
 struct fnd_gfx_buffer {
-    fnd_gfx_hardware*       owning_hardware;
-    memory_allocation   allocation;
-    VkBuffer            buffer;
-    resource_bind_cache bind_cache;
+    fnd_gfx_hardware*       hardware;
+    memory_allocation       allocation;
+    VkBuffer                buffer;
+    uint64_t                bytes;
+    fnd_gfx_buffer_usage    usage;
+    bind_cache              bind_cache;
 };
 
-VkBuffer get_native_buffer_handle(fnd_gfx_buffer* buffer) {
-    return buffer->buffer;
-}
-
-resource_bind_cache* get_buffer_resource_bind_cache (fnd_gfx_buffer*  buffer) {
-    return &buffer->bind_cache;
-}
-
 fnd_gfx_buffer* fnd_gfx_create_buffer(fnd_gfx_hardware* hardware, const fnd_gfx_buffer_create_info* info) {
-    fnd_gfx_buffer* buffer = malloc(sizeof(fnd_gfx_buffer));
-    if (!buffer) goto _fail; *buffer = (fnd_gfx_buffer){.owning_hardware = hardware};
+    const fnd_gfx_buffer_usage known = fnd_gfx_buffer_usage_uniform | fnd_gfx_buffer_usage_storage
+                                     | fnd_gfx_buffer_usage_copy_source | fnd_gfx_buffer_usage_copy_target;
+    if (info->bytes == 0 || info->usage == 0 || (info->usage & ~known)) return NULL;
 
-    if (vkCreateBuffer(hardware->logical_device, &(VkBufferCreateInfo){
-        .sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size        = info->bytes,
-        .usage       = fnd_gfx_buffer_usage_to_vk_buffer_usage(info->usage) | fnd_gfx_memory_access_to_vk_buffer_usage(info->access),
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE
-    }, 0, &buffer->buffer) != VK_SUCCESS) goto _fail;
+    fnd_gfx_buffer* buffer = calloc(1, sizeof(fnd_gfx_buffer));
+    if (!buffer) return NULL;
+    *buffer = (fnd_gfx_buffer){.hardware = hardware, .bytes = info->bytes, .usage = info->usage};
 
-    VkMemoryRequirements memory_requirements;
-    vkGetBufferMemoryRequirements(hardware->logical_device, buffer->buffer, &memory_requirements);
+    fnd_gfx_buffer_usage u = info->usage;
+    if (vkCreateBuffer(hardware->device, &(VkBufferCreateInfo){
+        .sType                  = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size                   = info->bytes,
+        .usage                  = (u & fnd_gfx_buffer_usage_uniform     ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0)
+                                | (u & fnd_gfx_buffer_usage_storage     ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0)
+                                | (u & fnd_gfx_buffer_usage_copy_source ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT   : 0)
+                                | (u & fnd_gfx_buffer_usage_copy_target ? VK_BUFFER_USAGE_TRANSFER_DST_BIT   : 0),
+        .sharingMode            = hardware_sharing_mode(hardware),
+        .queueFamilyIndexCount  = hardware->sharing_count,
+        .pQueueFamilyIndices    = hardware->sharing_families,
+    }, NULL, &buffer->buffer) != VK_SUCCESS) goto _fail;
 
-    if (!hardware_get_memory(
-        hardware, memory_requirements, 0, &buffer->allocation
-    )) goto _fail;
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(hardware->device, buffer->buffer, &requirements);
 
-    if (vkBindBufferMemory(
-        hardware->logical_device, buffer->buffer,
-        buffer->allocation.owning_pool->memory,
-        fnd_par_partition_query_offset(buffer->allocation.partition)
-    ) != VK_SUCCESS) goto _fail;
-
+    if (!hardware_alloc_memory(hardware, requirements, memory_kind_linear, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &buffer->allocation)) goto _fail;
+    if (vkBindBufferMemory(hardware->device, buffer->buffer, buffer->allocation.pool->memory, buffer->allocation.offset) != VK_SUCCESS) goto _fail;
     return buffer;
+
 _fail: fnd_gfx_free_buffer(buffer); return NULL;
 }
 
 void fnd_gfx_free_buffer(fnd_gfx_buffer* buffer) {
     if (!buffer) return;
-    shader_resource_unbind(buffer->owning_hardware, &buffer->bind_cache);
-    vkDestroyBuffer(buffer->owning_hardware->logical_device, buffer->buffer, 0);
-    hardware_free_memory(buffer->owning_hardware, buffer->allocation);
+    hardware_unbind(buffer->hardware, &buffer->bind_cache);
+    vkDestroyBuffer(buffer->hardware->device, buffer->buffer, NULL);
+    hardware_release_memory(&buffer->allocation);
     free(buffer);
 }
 
 uint64_t fnd_gfx_buffer_query_bytes(fnd_gfx_buffer* buffer) {
-    return fnd_par_partition_query_size(buffer->allocation.partition);
+    return buffer->bytes;
+}
+
+uint32_t fnd_gfx_buffer_bind(fnd_gfx_buffer* buffer, fnd_gfx_resource_type type) {
+    const VkPhysicalDeviceLimits* limits = &buffer->hardware->limits;
+    switch (type) {
+    case fnd_gfx_resource_type_uniform_buffer:
+        if (!(buffer->usage & fnd_gfx_buffer_usage_uniform) || buffer->bytes > limits->maxUniformBufferRange) return FND_GFX_INVALID_INDEX;
+        break;
+    case fnd_gfx_resource_type_storage_buffer:
+        if (!(buffer->usage & fnd_gfx_buffer_usage_storage) || buffer->bytes > limits->maxStorageBufferRange) return FND_GFX_INVALID_INDEX;
+        break;
+    default: return FND_GFX_INVALID_INDEX;
+    }
+
+    VkDescriptorBufferInfo buffer_info = {.buffer = buffer->buffer, .offset = 0, .range = VK_WHOLE_SIZE};
+    return hardware_bind(buffer->hardware, &buffer->bind_cache, type, &buffer_info, NULL);
 }
 
 // ===========================
 // Texture
 
 struct fnd_gfx_texture {
-    fnd_gfx_hardware*           owning_hardware;
+    fnd_gfx_hardware*           hardware;
     memory_allocation           allocation;
+    VkImage                     image;
+    VkImageView                 attachment_view;    // mip 0, all layers, all aspects
+    VkImageView                 shader_view;        // all mips and layers, single aspect
     fnd_gfx_texture_dimensions  dimensions;
     fnd_gfx_texture_format      format;
+    fnd_gfx_texture_usage       usage;
     uint32_t                    mip_levels;
     uint32_t                    layers;
-    VkImage                     image;
-    VkImageView                 view;
-    resource_bind_cache         bind_cache;
+    int                         external;           // window owned
+    bind_cache                  bind_cache;
 };
 
-VkImageView get_native_texture_handle(fnd_gfx_texture* texture) {
-    return texture->view;
+static int texture_info_valid(const fnd_gfx_texture_create_info* info) {
+    const fnd_gfx_texture_usage known = fnd_gfx_texture_usage_sampled | fnd_gfx_texture_usage_storage
+        | fnd_gfx_texture_usage_color_attachment | fnd_gfx_texture_usage_depth_stencil_attachment
+        | fnd_gfx_texture_usage_copy_source | fnd_gfx_texture_usage_copy_target;
+    const fnd_gfx_texture_usage attachments = fnd_gfx_texture_usage_color_attachment | fnd_gfx_texture_usage_depth_stencil_attachment;
+    fnd_gfx_texture_dimensions d = info->dimensions;
+
+    if (info->usage == 0 || (info->usage & ~known))                         return 0;
+    if (info->format == fnd_gfx_texture_format_undefined)                   return 0;
+    if (!TABLE_HAS(vk_formats, info->format))                               return 0;
+    if (!d.width || !d.height || !d.depth)                                  return 0;
+    if (!info->array_length || !info->mip_levels)                           return 0;
+
+    switch (info->type) {
+    case fnd_gfx_texture_type_1d:       return d.height == 1 && d.depth == 1;
+    case fnd_gfx_texture_type_2d:       return d.depth == 1;
+    case fnd_gfx_texture_type_3d:       return info->array_length == 1 && !(info->usage & attachments);
+    case fnd_gfx_texture_type_cubemap:  return d.depth == 1 && d.width == d.height && info->array_length % 6 == 0;
+    default:                            return 0;
+    }
 }
 
-resource_bind_cache* get_texture_resource_bind_cache(fnd_gfx_texture* texture) {
-    return &texture->bind_cache;
-}
-
-static inline VkFormat fnd_gfx_to_vk_texture_format(fnd_gfx_texture_format format) {
-    switch (format) {
-        case fnd_gfx_texture_format_undefined:              return VK_FORMAT_UNDEFINED;
-
-        case fnd_gfx_texture_format_r8_unorm:               return VK_FORMAT_R8_UNORM;
-        case fnd_gfx_texture_format_rg8_unorm:              return VK_FORMAT_R8G8_UNORM;
-        case fnd_gfx_texture_format_rgba8_unorm:            return VK_FORMAT_R8G8B8A8_UNORM;
-        case fnd_gfx_texture_format_rgba8_srgb:             return VK_FORMAT_R8G8B8A8_SRGB;
-        case fnd_gfx_texture_format_bgra8_unorm:            return VK_FORMAT_B8G8R8A8_UNORM;
-        case fnd_gfx_texture_format_bgra8_srgb:             return VK_FORMAT_B8G8R8A8_SRGB;
-
-        case fnd_gfx_texture_format_r16_float:              return VK_FORMAT_R16_SFLOAT;
-        case fnd_gfx_texture_format_rg16_float:             return VK_FORMAT_R16G16_SFLOAT;
-        case fnd_gfx_texture_format_rgba16_float:           return VK_FORMAT_R16G16B16A16_SFLOAT;
-
-        case fnd_gfx_texture_format_r32_float:              return VK_FORMAT_R32_SFLOAT;
-        case fnd_gfx_texture_format_rg32_float:             return VK_FORMAT_R32G32_SFLOAT;
-        case fnd_gfx_texture_format_rgba32_float:           return VK_FORMAT_R32G32B32A32_SFLOAT;
-
-        case fnd_gfx_texture_format_depth16_unorm:          return VK_FORMAT_D16_UNORM;
-        case fnd_gfx_texture_format_depth24_unorm_stencil8: return VK_FORMAT_D24_UNORM_S8_UINT;
-        case fnd_gfx_texture_format_depth32_float:          return VK_FORMAT_D32_SFLOAT;
-
-        default: assert(0 && "Invalid fnd_gfx_texture_format!");
-    } return VK_FORMAT_UNDEFINED;
-}
-
-static inline VkImageType fnd_gfx_texture_type_to_vk_image_type(fnd_gfx_texture_type type) {
+static VkImageViewType texture_view_type(fnd_gfx_texture_type type, uint32_t layers) {
     switch (type) {
-        case fnd_gfx_texture_type_1d:       return VK_IMAGE_TYPE_1D;
-        case fnd_gfx_texture_type_2d:       return VK_IMAGE_TYPE_2D;
-        case fnd_gfx_texture_type_cubemap:  return VK_IMAGE_TYPE_2D;
-        case fnd_gfx_texture_type_3d:       return VK_IMAGE_TYPE_3D;
-        default: assert(0 && "Invalid fnd_gfx_texture_type");
-    } return VK_IMAGE_TYPE_2D;
+    case fnd_gfx_texture_type_1d:       return layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY   : VK_IMAGE_VIEW_TYPE_1D;
+    case fnd_gfx_texture_type_3d:       return VK_IMAGE_VIEW_TYPE_3D;
+    case fnd_gfx_texture_type_cubemap:  return layers > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    default:                            return layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY   : VK_IMAGE_VIEW_TYPE_2D;
+    }
 }
 
-static inline VkImageUsageFlags fnd_gfx_memory_access_to_vk_image_usage(fnd_gfx_memory_access access) {
-    switch (access) {
-    case fnd_gfx_memory_access_rendering_internal:      return 0;
-    case fnd_gfx_memory_access_staging_read:            return VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    case fnd_gfx_memory_access_staging_write:           return VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    case fnd_gfx_memory_access_staging_read_and_write:  return VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    default: assert(0 && "Invalid fnd_gfx_memory_access!");
-    } return 0;
-}
-
-static inline VkImageUsageFlags fnd_gfx_texture_usage_to_vk_image_usage(fnd_gfx_texture_usage usage) {
-    switch (usage) {
-    case fnd_gfx_texture_usage_sampled:                     return VK_IMAGE_USAGE_SAMPLED_BIT;
-    case fnd_gfx_texture_usage_color_attachment:            return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    case fnd_gfx_texture_usage_depth_stencil_attachment:    return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    case fnd_gfx_texture_usage_storage:                     return VK_IMAGE_USAGE_STORAGE_BIT;
-    default: assert(0 && "Invalid fnd_gfx_texture_usage!");
-    } return 0;
+static VkImageView create_view(VkDevice device, VkImage image, VkImageViewType type, VkFormat format, VkImageSubresourceRange range) {
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(device, &(VkImageViewCreateInfo){
+        .sType              = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image              = image,
+        .viewType           = type,
+        .format             = format,
+        .subresourceRange   = range,
+    }, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return view;
 }
 
 fnd_gfx_texture* fnd_gfx_create_texture(fnd_gfx_hardware* hardware, const fnd_gfx_texture_create_info* info) {
-    fnd_gfx_texture* texture = malloc(sizeof(fnd_gfx_texture)); if (!texture) goto _fail;
+    if (!texture_info_valid(info)) return NULL;
+
+    fnd_gfx_texture_usage u      = info->usage;
+    VkFormat              format = vk_formats[info->format];
+    VkImageAspectFlags    aspect = format_aspects(info->format);
+    int                   cube   = info->type == fnd_gfx_texture_type_cubemap;
+
+    VkImageType image_type = info->type == fnd_gfx_texture_type_1d ? VK_IMAGE_TYPE_1D
+                           : info->type == fnd_gfx_texture_type_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    VkImageCreateFlags flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    VkImageUsageFlags  usage = (u & fnd_gfx_texture_usage_sampled                  ? VK_IMAGE_USAGE_SAMPLED_BIT                  : 0)
+                             | (u & fnd_gfx_texture_usage_storage                  ? VK_IMAGE_USAGE_STORAGE_BIT                  : 0)
+                             | (u & fnd_gfx_texture_usage_color_attachment         ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT         : 0)
+                             | (u & fnd_gfx_texture_usage_depth_stencil_attachment ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0)
+                             | (u & fnd_gfx_texture_usage_copy_source              ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT             : 0)
+                             | (u & fnd_gfx_texture_usage_copy_target              ? VK_IMAGE_USAGE_TRANSFER_DST_BIT             : 0);
+
+    // Hardware support of format, usage and size
+    if (cube && info->array_length > 6 && !hardware->feature_cube_array) return NULL;
+    VkImageFormatProperties support;
+    if (vkGetPhysicalDeviceImageFormatProperties(
+        hardware->physical_device, format, image_type, VK_IMAGE_TILING_OPTIMAL, usage, flags, &support
+    ) != VK_SUCCESS) return NULL;
+    if (info->mip_levels   > support.maxMipLevels
+     || info->array_length > support.maxArrayLayers
+     || info->dimensions.width  > support.maxExtent.width
+     || info->dimensions.height > support.maxExtent.height
+     || info->dimensions.depth  > support.maxExtent.depth) return NULL;
+
+    fnd_gfx_texture* texture = calloc(1, sizeof(fnd_gfx_texture));
+    if (!texture) return NULL;
     *texture = (fnd_gfx_texture){
-        .owning_hardware = hardware, 
+        .hardware   = hardware,
         .dimensions = info->dimensions,
-        .mip_levels = info->mipmap_layers,
+        .format     = info->format,
+        .usage      = info->usage,
+        .mip_levels = info->mip_levels,
         .layers     = info->array_length,
-        .format     = info->format
     };
 
-    if (vkCreateImage(hardware->logical_device, &(VkImageCreateInfo){
-        .sType          = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType      = fnd_gfx_texture_type_to_vk_image_type(info->type),
-        .extent.width   = info->dimensions.width,
-        .extent.height  = info->dimensions.height,
-        .extent.depth   = info->dimensions.depth,
-        .mipLevels      = info->mipmap_layers,
-        .arrayLayers    = info->array_length,
-        .format         = fnd_gfx_to_vk_texture_format(info->format),
-        .tiling         = VK_IMAGE_TILING_OPTIMAL,
-        .initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED,
-        .usage          = fnd_gfx_texture_usage_to_vk_image_usage(info->usage) | fnd_gfx_memory_access_to_vk_image_usage(info->memory_access),
-        .sharingMode    = VK_SHARING_MODE_EXCLUSIVE,
-        .samples        = VK_SAMPLE_COUNT_1_BIT,
-        .flags          = 0,
-    }, 0, &texture->image) != VK_SUCCESS) goto _fail;
+    if (vkCreateImage(hardware->device, &(VkImageCreateInfo){
+        .sType                  = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags                  = flags,
+        .imageType              = image_type,
+        .format                 = format,
+        .extent                 = {info->dimensions.width, info->dimensions.height, info->dimensions.depth},
+        .mipLevels              = info->mip_levels,
+        .arrayLayers            = info->array_length,
+        .samples                = VK_SAMPLE_COUNT_1_BIT,
+        .tiling                 = VK_IMAGE_TILING_OPTIMAL,
+        .usage                  = usage,
+        .sharingMode            = hardware_sharing_mode(hardware),
+        .queueFamilyIndexCount  = hardware->sharing_count,
+        .pQueueFamilyIndices    = hardware->sharing_families,
+        .initialLayout          = VK_IMAGE_LAYOUT_UNDEFINED,
+    }, NULL, &texture->image) != VK_SUCCESS) goto _fail;
 
-    VkMemoryRequirements memory_requirements;
-    vkGetImageMemoryRequirements(hardware->logical_device, texture->image, &memory_requirements);
-    if (!hardware_get_memory(hardware, memory_requirements, 0, &texture->allocation)) goto _fail;
-    vkBindImageMemory(
-        hardware->logical_device, texture->image, 
-        texture->allocation.owning_pool->memory, 
-        fnd_par_partition_query_offset(texture->allocation.partition)
-    );
+    VkMemoryRequirements requirements;
+    vkGetImageMemoryRequirements(hardware->device, texture->image, &requirements);
+    if (!hardware_alloc_memory(hardware, requirements, memory_kind_optimal, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->allocation)) goto _fail;
+    if (vkBindImageMemory(hardware->device, texture->image, texture->allocation.pool->memory, texture->allocation.offset) != VK_SUCCESS) goto _fail;
 
-    if (vkCreateImageView(hardware->logical_device, &(VkImageViewCreateInfo){
-        .sType                              = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image                              = texture->image,
-        .viewType                           = VK_IMAGE_VIEW_TYPE_2D,
-        .format                             = fnd_gfx_to_vk_texture_format(info->format),
-        .subresourceRange.aspectMask        = VK_IMAGE_ASPECT_COLOR_BIT,
-        .subresourceRange.baseMipLevel      = 0,
-        .subresourceRange.levelCount        = 1,
-        .subresourceRange.baseArrayLayer    = 0,
-        .subresourceRange.layerCount        = 1,
-    }, 0, &texture->view) != VK_SUCCESS) goto _fail;
+    if (u & (fnd_gfx_texture_usage_color_attachment | fnd_gfx_texture_usage_depth_stencil_attachment)) {
+        VkImageViewType type = info->type == fnd_gfx_texture_type_1d
+            ? (info->array_length > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
+            : (info->array_length > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+        texture->attachment_view = create_view(hardware->device, texture->image, type, format,
+            (VkImageSubresourceRange){aspect, 0, 1, 0, info->array_length});
+        if (!texture->attachment_view) goto _fail;
+    }
+
+    if (u & (fnd_gfx_texture_usage_sampled | fnd_gfx_texture_usage_storage)) {
+        VkImageAspectFlags shader_aspect = aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
+        texture->shader_view = create_view(hardware->device, texture->image, texture_view_type(info->type, info->array_length), format,
+            (VkImageSubresourceRange){shader_aspect, 0, info->mip_levels, 0, info->array_length});
+        if (!texture->shader_view) goto _fail;
+    }
 
     return texture;
 _fail: fnd_gfx_free_texture(texture); return NULL;
-};
+}
 
 void fnd_gfx_free_texture(fnd_gfx_texture* texture) {
     if (!texture) return;
-    shader_resource_unbind(texture->owning_hardware, &texture->bind_cache);
-    vkDestroyImageView(texture->owning_hardware->logical_device, texture->view, NULL);
-    vkDestroyImage(texture->owning_hardware->logical_device, texture->image, NULL);
-    hardware_free_memory(texture->owning_hardware, texture->allocation);
+    if (texture->external) { assert(0 && "Window images are owned by the window!"); return; }
+
+    VkDevice device = texture->hardware->device;
+    hardware_unbind(texture->hardware, &texture->bind_cache);
+    vkDestroyImageView(device, texture->shader_view,     NULL);
+    vkDestroyImageView(device, texture->attachment_view, NULL);
+    vkDestroyImage    (device, texture->image,           NULL);
+    hardware_release_memory(&texture->allocation);
     free(texture);
 }
 
@@ -2147,1066 +1973,901 @@ fnd_gfx_texture_format fnd_gfx_texture_query_format(fnd_gfx_texture* texture) {
     return texture->format;
 }
 
+uint32_t fnd_gfx_texture_bind(fnd_gfx_texture* texture, fnd_gfx_resource_type type) {
+    VkImageLayout layout;
+    switch (type) {
+    case fnd_gfx_resource_type_sampled_texture:
+        if (!(texture->usage & fnd_gfx_texture_usage_sampled)) return FND_GFX_INVALID_INDEX;
+        layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;     // fnd_gfx_use_shader_read
+        break;
+    case fnd_gfx_resource_type_storage_texture:
+        if (!(texture->usage & fnd_gfx_texture_usage_storage)) return FND_GFX_INVALID_INDEX;
+        layout = VK_IMAGE_LAYOUT_GENERAL;               // fnd_gfx_use_shader_read_write
+        break;
+    default: return FND_GFX_INVALID_INDEX;
+    }
+
+    VkDescriptorImageInfo image_info = {.imageView = texture->shader_view, .imageLayout = layout};
+    return hardware_bind(texture->hardware, &texture->bind_cache, type, NULL, &image_info);
+}
+
 // ===========================
 // Sampler
 
-static inline VkFilter fnd_gfx_to_vk_filter(fnd_gfx_sampler_filter filter) {
-    switch (filter) {
-    case fnd_gfx_sampler_filter_nearest:    return VK_FILTER_NEAREST;
-    case fnd_gfx_sampler_filter_linear:     return VK_FILTER_LINEAR;
-    default: assert(0 && "Invalid fnd_gfx_sampler_filter!");
-    } return 0;
-}
-
-static inline VkSamplerMipmapMode fnd_gfx_to_vk_mipmap_mode(fnd_gfx_sampler_filter filter) {
-    switch (filter) {
-    case fnd_gfx_sampler_filter_nearest:    return VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    case fnd_gfx_sampler_filter_linear:     return VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    default: assert(0 && "Invalid fnd_gfx_sampler_filter!");
-    } return 0;
-}
-
-static inline VkSamplerAddressMode fnd_gfx_to_vk_sampler_wrapping(fnd_gfx_sampler_wrapping wrapping) {
-    switch (wrapping) {
-        case fnd_gfx_sampler_wrapping_repeat:                   return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        case fnd_gfx_sampler_wrapping_repeat_mirrored:          return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-        case fnd_gfx_sampler_wrapping_repeat_clamp_coordinates: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        case fnd_gfx_sampler_wrapping_repeat_clamp_texture:     return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        default: assert(0 && "Invalid fnd_gfx_sampler_wrapping!");
-    } return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-}
-
 struct fnd_gfx_sampler {
-    fnd_gfx_hardware*       owning_hardware;
+    fnd_gfx_hardware*   hardware;
     VkSampler           sampler;
-    resource_bind_cache bind_cache;
+    bind_cache          bind_cache;
 };
 
-VkSampler get_native_sampler_handle(fnd_gfx_sampler* sampler) {
-    return sampler->sampler;
-}
+static int sampler_info_valid(const fnd_gfx_hardware* hardware, const fnd_gfx_sampler_create_info* info) {
+    const float max_bias = hardware->limits.maxSamplerLodBias;
+    if (!TABLE_HAS(vk_filters, info->mag_filter) || !TABLE_HAS(vk_filters, info->min_filter))         return 0;
+    if (!TABLE_HAS(vk_mipmap_modes, info->mipmap_filter))                                              return 0;
+    if (!TABLE_HAS(vk_wrappings, info->x_coord_wrapping) || !TABLE_HAS(vk_wrappings, info->y_coord_wrapping)
+     || !TABLE_HAS(vk_wrappings, info->z_coord_wrapping))                                              return 0;
+    if (!(info->min_lod <= info->max_lod))                                                              return 0; // also rejects NaN
+    if (!(info->mip_lod_bias >= -max_bias && info->mip_lod_bias <= max_bias))                          return 0;
+    if (!info->unnormalized_coordinates)                                                                return 1;
 
-resource_bind_cache* get_sampler_resource_bind_cache(fnd_gfx_sampler* sampler) {
-    return &sampler->bind_cache;
+    // Spec: unnormalized coordinates read mip 0 only, with one filter and clamped x / y addressing
+    return info->min_filter == info->mag_filter && info->mipmap_filter == fnd_gfx_sampler_filter_nearest
+        && info->min_lod == 0.0f && info->max_lod == 0.0f
+        && info->x_coord_wrapping >= fnd_gfx_sampler_wrapping_repeat_clamp_coordinates
+        && info->y_coord_wrapping >= fnd_gfx_sampler_wrapping_repeat_clamp_coordinates;
 }
 
 fnd_gfx_sampler* fnd_gfx_create_sampler(fnd_gfx_hardware* hardware, const fnd_gfx_sampler_create_info* info) {
-    fnd_gfx_sampler* sampler = malloc(sizeof(fnd_gfx_sampler)); if (!sampler) goto _fail;
-    *sampler = (fnd_gfx_sampler){.owning_hardware = hardware};
+    if (!sampler_info_valid(hardware, info)) return NULL;
+    fnd_gfx_sampler* sampler = calloc(1, sizeof(fnd_gfx_sampler));
+    if (!sampler) return NULL;
+    sampler->hardware = hardware;
 
-    if (vkCreateSampler(hardware->logical_device, &(VkSamplerCreateInfo){
-        .sType  = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter               = fnd_gfx_to_vk_filter(info->mag_filter),
-        .minFilter               = fnd_gfx_to_vk_filter(info->min_filter),
-        .mipmapMode              = fnd_gfx_to_vk_mipmap_mode(info->mipmap_filter),
-        .addressModeU            = fnd_gfx_to_vk_sampler_wrapping(info->x_coord_wrapping),
-        .addressModeV            = fnd_gfx_to_vk_sampler_wrapping(info->y_coord_wrapping),
-        .addressModeW            = fnd_gfx_to_vk_sampler_wrapping(info->z_coord_wrapping),
-        .mipLodBias              = info->mip_lod_bias,
-        .anisotropyEnable        = VK_FALSE,    // todo!
-        .maxAnisotropy           = hardware->physical_device_properties.limits.maxSamplerAnisotropy,
-        .compareEnable           = VK_FALSE,
-        .compareOp               = VK_COMPARE_OP_ALWAYS,
-        .minLod                  = info->min_lod,
-        .maxLod                  = info->max_lod,
-        .borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-        .unnormalizedCoordinates = info->unnormalized_coordinates ? VK_TRUE : VK_FALSE
-    }, 0, &sampler->sampler) != VK_SUCCESS) goto _fail;
+    if (vkCreateSampler(hardware->device, &(VkSamplerCreateInfo){
+        .sType                      = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter                  = TABLE(vk_filters, info->mag_filter),
+        .minFilter                  = TABLE(vk_filters, info->min_filter),
+        .mipmapMode                 = TABLE(vk_mipmap_modes, info->mipmap_filter),
+        .addressModeU               = TABLE(vk_wrappings, info->x_coord_wrapping),
+        .addressModeV               = TABLE(vk_wrappings, info->y_coord_wrapping),
+        .addressModeW               = TABLE(vk_wrappings, info->z_coord_wrapping),
+        .mipLodBias                 = info->mip_lod_bias,
+        .maxAnisotropy              = 1.0f,
+        .compareOp                  = VK_COMPARE_OP_ALWAYS,
+        .minLod                     = info->min_lod,
+        .maxLod                     = info->max_lod,
+        .borderColor                = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+        .unnormalizedCoordinates    = info->unnormalized_coordinates ? VK_TRUE : VK_FALSE,
+    }, NULL, &sampler->sampler) != VK_SUCCESS) { free(sampler); return NULL; }
 
     return sampler;
-_fail: fnd_gfx_free_sampler(sampler); return NULL;
 }
 
 void fnd_gfx_free_sampler(fnd_gfx_sampler* sampler) {
     if (!sampler) return;
-    shader_resource_unbind(sampler->owning_hardware, &sampler->bind_cache);
-    vkDestroySampler(sampler->owning_hardware->logical_device, sampler->sampler, 0);
+    hardware_unbind(sampler->hardware, &sampler->bind_cache);
+    vkDestroySampler(sampler->hardware->device, sampler->sampler, NULL);
     free(sampler);
+}
+
+uint32_t fnd_gfx_sampler_bind(fnd_gfx_sampler* sampler) {
+    VkDescriptorImageInfo image_info = {.sampler = sampler->sampler};
+    return hardware_bind(sampler->hardware, &sampler->bind_cache, fnd_gfx_resource_type_sampler, NULL, &image_info);
 }
 
 // ===========================
 // Shader
 
 struct fnd_gfx_shader {
-    fnd_gfx_hardware*   owning_hardware;
-    VkShaderModule  module;
+    fnd_gfx_hardware*   hardware;
+    VkShaderModule      module;
 };
 
 fnd_gfx_shader* fnd_gfx_create_shader(fnd_gfx_hardware* hardware, const fnd_gfx_shader_create_info* info) {
-    fnd_gfx_shader* shader = calloc(1, sizeof(fnd_gfx_shader)); if (!shader) goto _fail;
-    *shader = (fnd_gfx_shader){.owning_hardware = hardware};
+    if (!info->code || info->bytes < 4 || info->bytes % 4 || info->code[0] != 0x07230203u) return NULL; // SPIR-V magic
 
-    if (vkCreateShaderModule(hardware->logical_device, &(VkShaderModuleCreateInfo){
+    fnd_gfx_shader* shader = calloc(1, sizeof(fnd_gfx_shader));
+    if (!shader) return NULL;
+    shader->hardware = hardware;
+
+    if (vkCreateShaderModule(hardware->device, &(VkShaderModuleCreateInfo){
         .sType      = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize   = info->source_size,
-        .pCode      = (uint32_t*)info->source_code
-    }, 0, &shader->module) != VK_SUCCESS) {
-        return 0x0; // failed to create shader module
-    }
+        .codeSize   = info->bytes,
+        .pCode      = info->code,
+    }, NULL, &shader->module) != VK_SUCCESS) { free(shader); return NULL; }
 
     return shader;
-_fail: fnd_gfx_free_shader(shader); return NULL;
 }
 
 void fnd_gfx_free_shader(fnd_gfx_shader* shader) {
-    if (shader == 0x0) return;
-    vkDestroyShaderModule(shader->owning_hardware->logical_device, shader->module, 0);
+    if (!shader) return;
+    vkDestroyShaderModule(shader->hardware->device, shader->module, NULL);
     free(shader);
 }
 
 // ===========================
 // Graphics Pipeline
 
-static inline VkShaderStageFlags fnd_gfx_to_vk_shader_stage(fnd_gfx_shader_stage stage) {
-    switch (stage) {
-    case fnd_gfx_shader_stage_vertex:   return VK_SHADER_STAGE_VERTEX_BIT;
-    case fnd_gfx_shader_stage_geometry: return VK_SHADER_STAGE_GEOMETRY_BIT;
-    case fnd_gfx_shader_stage_pixel:    return VK_SHADER_STAGE_FRAGMENT_BIT;
-    default: assert(0 && "Invalid fnd_gfx_shader_stage!");
-    } return VK_SHADER_STAGE_VERTEX_BIT;
-}
-
-static inline VkPrimitiveTopology fnd_gfx_to_vk_primitive_topology(fnd_gfx_primitive_topology topology) {
-    switch (topology) {
-        case fnd_gfx_primitive_topology_point_list:     return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-        case fnd_gfx_primitive_topology_line_list:      return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-        case fnd_gfx_primitive_topology_line_strip:     return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-        case fnd_gfx_primitive_topology_triangle_list:  return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-        case fnd_gfx_primitive_topology_triangle_strip: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-        default: assert(0 && "Invalid fnd_gfx_primitive_topology!");
-    } return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-}
-
-static inline VkCullModeFlags fnd_gfx_to_vk_cull_mode(fnd_gfx_cull_mode mode) {
-    switch (mode) {
-        case fnd_gfx_cull_mode_none:            return VK_CULL_MODE_NONE;
-        case fnd_gfx_cull_mode_front:           return VK_CULL_MODE_FRONT_BIT;
-        case fnd_gfx_cull_mode_back:            return VK_CULL_MODE_BACK_BIT;
-        case fnd_gfx_cull_mode_front_and_back:  return VK_CULL_MODE_FRONT_AND_BACK;
-        default: assert(0 && "Invalid fnd_gfx_cull_mode!");
-    } return VK_CULL_MODE_NONE;
-}
-
-static inline VkPolygonMode fnd_gfx_to_vk_fill_mode(fnd_gfx_fill_mode mode) {
-    switch (mode) {
-        case fnd_gfx_fill_mode_solid:       return VK_POLYGON_MODE_FILL;
-        case fnd_gfx_fill_mode_wireframe:   return VK_POLYGON_MODE_LINE;
-        default: assert(0 && "Invalid fnd_gfx_fill_mode!");
-    } return VK_POLYGON_MODE_FILL;
-}
-
-static inline VkBlendFactor fnd_gfx_to_vk_blend_factor(fnd_gfx_blend_factor factor) {
-    switch (factor) {
-        case fnd_gfx_blend_factor_zero:                     return VK_BLEND_FACTOR_ZERO;
-        case fnd_gfx_blend_factor_one:                      return VK_BLEND_FACTOR_ONE;
-
-        case fnd_gfx_blend_factor_src_color:                return VK_BLEND_FACTOR_SRC_COLOR;
-        case fnd_gfx_blend_factor_one_minus_src_color:      return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-
-        case fnd_gfx_blend_factor_dst_color:                return VK_BLEND_FACTOR_DST_COLOR;
-        case fnd_gfx_blend_factor_one_minus_dst_color:      return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-
-        case fnd_gfx_blend_factor_src_alpha:                return VK_BLEND_FACTOR_SRC_ALPHA;
-        case fnd_gfx_blend_factor_one_minus_src_alpha:      return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-
-        case fnd_gfx_blend_factor_dst_alpha:                return VK_BLEND_FACTOR_DST_ALPHA;
-        case fnd_gfx_blend_factor_one_minus_dst_alpha:      return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-
-        case fnd_gfx_blend_factor_constant_color:           return VK_BLEND_FACTOR_CONSTANT_COLOR;
-        case fnd_gfx_blend_factor_one_minus_constant_color: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-
-        case fnd_gfx_blend_factor_constant_alpha:           return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-        case fnd_gfx_blend_factor_one_minus_constant_alpha: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-
-        case fnd_gfx_blend_factor_src_alpha_saturate:       return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-        default: assert(0 && "Invalid fnd_gfx_blend_factor!");
-    } return VK_BLEND_FACTOR_ZERO;
-}
-
-static inline VkBlendOp fnd_gfx_to_vk_blend_op(fnd_gfx_blend_op op) {
-    switch (op) {
-        case fnd_gfx_blend_op_add:              return VK_BLEND_OP_ADD;
-        case fnd_gfx_blend_op_subtract:         return VK_BLEND_OP_SUBTRACT;
-        case fnd_gfx_blend_op_reverse_subtract: return VK_BLEND_OP_REVERSE_SUBTRACT;
-        case fnd_gfx_blend_op_min:              return VK_BLEND_OP_MIN;
-        case fnd_gfx_blend_op_max:              return VK_BLEND_OP_MAX;
-        default: assert(0 && "Invalid fnd_gfx_blend_op!");
-    } return VK_BLEND_OP_ADD;
-}
-
 struct fnd_gfx_pipeline {
-    fnd_gfx_hardware*       owning_hardware;
+    fnd_gfx_hardware*   hardware;
     VkPipeline          pipeline;
-    VkPipelineLayout    layout;
-    uint32_t            constants_offset[fnd_gfx_shader_stage_count];
 };
 
-fnd_gfx_pipeline* fnd_gfx_create_pipeline(fnd_gfx_hardware* hardware, const fnd_gfx_pipeline_create_info* info) {
-    // For later, just initializing in case of _fail
-    VkFormat*                            formats_aux_array = NULL;
-    VkPipelineColorBlendAttachmentState* color_blend_attachments = NULL;
+static int format_has_features(const fnd_gfx_hardware* hardware, fnd_gfx_texture_format format, VkFormatFeatureFlags features) {
+    VkFormatProperties properties;
+    vkGetPhysicalDeviceFormatProperties(hardware->physical_device, vk_formats[format], &properties);
+    return (properties.optimalTilingFeatures & features) == features;
+}
 
-    fnd_gfx_pipeline* pipeline = malloc(sizeof(fnd_gfx_pipeline));
-    if (!pipeline) goto _fail; *pipeline = (fnd_gfx_pipeline){.owning_hardware = hardware};
+// Contract and hardware checks, every enum is table checked before use
+static int pipeline_info_valid(const fnd_gfx_hardware* hardware, const fnd_gfx_pipeline_create_info* info) {
+    const fnd_gfx_pipeline_attachment_state* attachments = &info->attachment_state;
+    const fnd_gfx_pipeline_blend_state*      blend       = &info->blend_state;
+    const fnd_gfx_pipeline_rasterizer_state* rasterizer  = &info->rasterizer_state;
+    fnd_gfx_texture_format                   depth       = attachments->depth_stencil_format;
 
-    // Constants ranges
+    if (!info->shaders[fnd_gfx_shader_stage_vertex])                                    return 0;
+    if (attachments->color_attachments_count > FND_GFX_MAX_COLOR_ATTACHMENTS)           return 0;
+    if (attachments->color_attachments_count > hardware->limits.maxColorAttachments)    return 0;
+    if (attachments->color_attachments_count && !attachments->color_attachments_formats) return 0;
+    if (rasterizer->fill_mode == fnd_gfx_fill_mode_wireframe && !hardware->feature_wireframe) return 0;
+    if (rasterizer->depth_clamp_enable && !hardware->feature_depth_clamp)               return 0;
 
-    uint32_t            constants_ranges_count = 0;
-    VkPushConstantRange constants_ranges[fnd_gfx_shader_stage_count];
-    uint32_t            constants_offset = 0;
-    for (uint32_t stage = 0; stage < fnd_gfx_shader_stage_count; stage++) {
-        if (!info->shader_stages.constants[stage]) continue;
-        constants_ranges[constants_ranges_count++] = (VkPushConstantRange){
-            .stageFlags = fnd_gfx_to_vk_shader_stage(stage),
-            .offset     = constants_offset,
-            .size       = info->shader_stages.constants[stage],
-        };
-        pipeline->constants_offset[stage] = constants_offset;
-        constants_offset += info->shader_stages.constants[stage];
+    if (!TABLE_HAS(vk_topologies,  info->input_assembler_state.topology))               return 0;
+    if (!TABLE_HAS(vk_cull_modes,  rasterizer->cull_mode))                              return 0;
+    if (!TABLE_HAS(vk_fill_modes,  rasterizer->fill_mode))                              return 0;
+    if (!TABLE_HAS(vk_compare_ops, info->depth_stencil_state.depth_compare_op))         return 0;
+    if (!TABLE_HAS(vk_blend_ops,   blend->blend_op) || !TABLE_HAS(vk_blend_ops, blend->alpha_blend_op)) return 0;
+    if (!TABLE_HAS(vk_blend_factors, blend->src_factor)       || !TABLE_HAS(vk_blend_factors, blend->dst_factor)
+     || !TABLE_HAS(vk_blend_factors, blend->alpha_src_factor) || !TABLE_HAS(vk_blend_factors, blend->alpha_dst_factor)) return 0;
+
+    // Color formats render (and blend when enabled), undefined marks an unused attachment
+    VkFormatFeatureFlags color_features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+                                        | (blend->blend_enable ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0);
+    for (uint32_t i = 0; i < attachments->color_attachments_count; i++) {
+        fnd_gfx_texture_format format = attachments->color_attachments_formats[i];
+        if (!TABLE_HAS(vk_formats, format))                                             return 0;
+        if (!format) continue;
+        if (format_aspects(format) != VK_IMAGE_ASPECT_COLOR_BIT)                        return 0;
+        if (!format_has_features(hardware, format, color_features))                     return 0;
     }
 
-    // Pipeline Layout
+    if (!TABLE_HAS(vk_formats, depth))                                                  return 0;
+    if (!depth)                                                                         return 1;
+    return (format_aspects(depth) & VK_IMAGE_ASPECT_DEPTH_BIT)
+        && format_has_features(hardware, depth, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+}
 
-    if (vkCreatePipelineLayout(hardware->logical_device, &(VkPipelineLayoutCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .pushConstantRangeCount = constants_ranges_count,
-        .pPushConstantRanges    = constants_ranges,
-        .setLayoutCount         = 1,
-        .pSetLayouts            = &hardware->bindless_descriptor_layout
-    }, NULL, &pipeline->layout) != VK_SUCCESS) goto _fail;
+fnd_gfx_pipeline* fnd_gfx_create_pipeline(fnd_gfx_hardware* hardware, const fnd_gfx_pipeline_create_info* info) {
+    if (!pipeline_info_valid(hardware, info)) return NULL;
+    const fnd_gfx_pipeline_attachment_state* attachments = &info->attachment_state;
+    const fnd_gfx_pipeline_blend_state*      blend       = &info->blend_state;
+    fnd_gfx_texture_format                   depth_fnd   = attachments->depth_stencil_format;
 
-    // Dynamic State
+    fnd_gfx_pipeline* pipeline = calloc(1, sizeof(fnd_gfx_pipeline));
+    if (!pipeline) return NULL;
+    pipeline->hardware = hardware;
 
-    VkPipelineDynamicStateCreateInfo dynamic_state = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = config_all_pipelines_dynamic_state_count,
-        .pDynamicStates    = config_all_pipelines_dynamic_state_array
-    };
-
-    // Shader Stages
-
-    uint32_t stages_count = 0;
+    // Shader stages
+    uint32_t                        stages_count = 0;
     VkPipelineShaderStageCreateInfo stages[fnd_gfx_shader_stage_count];
-
     for (uint32_t stage = 0; stage < fnd_gfx_shader_stage_count; stage++) {
-        if (!info->shader_stages.shaders[stage]) continue;
+        if (!info->shaders[stage]) continue;
         stages[stages_count++] = (VkPipelineShaderStageCreateInfo){
             .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage  = fnd_gfx_to_vk_shader_stage(stage),
-            .module = info->shader_stages.shaders[stage]->module,
-            .pName  = "main"
+            .stage  = vk_shader_stages[stage],
+            .module = info->shaders[stage]->module,
+            .pName  = "main",
         };
     }
 
-    // Vertex Input
-    // Enforce vertex pulling
-
-    VkPipelineVertexInputStateCreateInfo vertex_input = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount   = 0,
-        .pVertexBindingDescriptions      = NULL,
-        .vertexAttributeDescriptionCount = 0,
-        .pVertexAttributeDescriptions    = NULL
-    };
-
-    // Input Assembly
-
-    VkPipelineInputAssemblyStateCreateInfo input_assembly = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology               = fnd_gfx_to_vk_primitive_topology(info->input_assembler_state.topology),
-        .primitiveRestartEnable = VK_FALSE
-    };
-
-    // Rasterizer
-
-    VkPipelineRasterizationStateCreateInfo rasterizer = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .polygonMode = (info->rasterizer_state.fill_mode == fnd_gfx_fill_mode_wireframe)
-            ? VK_POLYGON_MODE_LINE
-            : VK_POLYGON_MODE_FILL,
-        .cullMode  = fnd_gfx_to_vk_cull_mode(info->rasterizer_state.cull_mode),
-        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-        .lineWidth = 1.0f,
-        .depthClampEnable = info->rasterizer_state.depth_clamp_enable,
-        .rasterizerDiscardEnable = VK_FALSE
-    };
-
-    // Viewport
-
-    VkPipelineViewportStateCreateInfo viewport_state = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-        .viewportCount  = 1,
-        .scissorCount   = 1
-    };
-
-    // Multisampling
-
-    VkPipelineMultisampleStateCreateInfo multisampling = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT
-    };
-
-    // Depth / Stencil
-
-    VkPipelineDepthStencilStateCreateInfo depth = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable  = info->depth_stencil_state.depth_test_enable,
-        .depthWriteEnable = info->depth_stencil_state.depth_write_enable,
-    };
-
-    // Color Blend
-
-    color_blend_attachments = malloc(info->attachment_state.color_attachments_count * sizeof(VkPipelineColorBlendAttachmentState));
-    if (!color_blend_attachments) goto _fail;
-    for (uint32_t i = 0; i < info->attachment_state.color_attachments_count; i++) {
-        color_blend_attachments[i] = (VkPipelineColorBlendAttachmentState){
-            .blendEnable         = info->blend_state.blend_enable ? VK_TRUE : VK_FALSE,
-            .srcColorBlendFactor = fnd_gfx_to_vk_blend_factor(info->blend_state.src_factor),
-            .dstColorBlendFactor = fnd_gfx_to_vk_blend_factor(info->blend_state.dst_factor),
-            .colorBlendOp        = fnd_gfx_to_vk_blend_op(info->blend_state.blend_op),
-            .colorWriteMask =
-                VK_COLOR_COMPONENT_R_BIT |
-                VK_COLOR_COMPONENT_G_BIT |
-                VK_COLOR_COMPONENT_B_BIT |
-                VK_COLOR_COMPONENT_A_BIT
+    // Attachments
+    VkFormat                            color_formats[FND_GFX_MAX_COLOR_ATTACHMENTS];
+    VkPipelineColorBlendAttachmentState color_blends [FND_GFX_MAX_COLOR_ATTACHMENTS];
+    for (uint32_t i = 0; i < attachments->color_attachments_count; i++) {
+        color_formats[i] = TABLE(vk_formats, attachments->color_attachments_formats[i]);
+        color_blends[i]  = (VkPipelineColorBlendAttachmentState){
+            .blendEnable            = blend->blend_enable ? VK_TRUE : VK_FALSE,
+            .colorBlendOp           = TABLE(vk_blend_ops,     blend->blend_op),
+            .srcColorBlendFactor    = TABLE(vk_blend_factors, blend->src_factor),
+            .dstColorBlendFactor    = TABLE(vk_blend_factors, blend->dst_factor),
+            .alphaBlendOp           = TABLE(vk_blend_ops,     blend->alpha_blend_op),
+            .srcAlphaBlendFactor    = TABLE(vk_blend_factors, blend->alpha_src_factor),
+            .dstAlphaBlendFactor    = TABLE(vk_blend_factors, blend->alpha_dst_factor),
+            .colorWriteMask         = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
         };
     }
 
-    VkPipelineColorBlendStateCreateInfo blend = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = info->attachment_state.color_attachments_count,
-        .pAttachments    = color_blend_attachments
-    };
+    VkFormat depth_format   = vk_formats[depth_fnd];
+    VkFormat stencil_format = format_aspects(depth_fnd) & VK_IMAGE_ASPECT_STENCIL_BIT ? depth_format : VK_FORMAT_UNDEFINED;
 
-    // Render target info
-    
-    formats_aux_array = malloc(info->attachment_state.color_attachments_count * sizeof(VkFormat));
-    if (!formats_aux_array) goto _fail;
-    for (uint32_t i = 0; i < info->attachment_state.color_attachments_count; i++) {
-        formats_aux_array[i] = fnd_gfx_to_vk_texture_format(info->attachment_state.color_attachments_formats[i]);
-    }
-
-    VkFormat depth_format = info->attachment_state.depth_stencil_format ? 
-        fnd_gfx_to_vk_texture_format(*info->attachment_state.depth_stencil_format) : VK_FORMAT_UNDEFINED;
-
-    VkPipelineRenderingCreateInfoKHR render_target_info = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount    = info->attachment_state.color_attachments_count,
-        .pColorAttachmentFormats = formats_aux_array,
-        .depthAttachmentFormat   = depth_format,
-        .stencilAttachmentFormat = depth_format
-    };
-
-    // Graphics Pipeline
-
-    if (vkCreateGraphicsPipelines(hardware->logical_device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+    if (vkCreateGraphicsPipelines(hardware->device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
         .sType                  = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext                  = &render_target_info,
-        .pDynamicState          = &dynamic_state,
+        .pNext                  = &(VkPipelineRenderingCreateInfo){
+            .sType                      = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount       = attachments->color_attachments_count,
+            .pColorAttachmentFormats    = color_formats,
+            .depthAttachmentFormat      = depth_format,
+            .stencilAttachmentFormat    = stencil_format,
+        },
         .stageCount             = stages_count,
         .pStages                = stages,
-        .pVertexInputState      = &vertex_input,
-        .pInputAssemblyState    = &input_assembly,
-        .pViewportState         = &viewport_state,
-        .pRasterizationState    = &rasterizer,
-        .pMultisampleState      = &multisampling,
-        .pDepthStencilState     = &depth,
-        .pColorBlendState       = &blend,
-        .layout                 = pipeline->layout,
-        .basePipelineHandle     = VK_NULL_HANDLE,
-        .basePipelineIndex      = -1, 
-        .subpass                = 0,
-    }, NULL, &pipeline->pipeline) != VK_SUCCESS) goto _fail;
+        .pVertexInputState      = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO
+        },
+        .pInputAssemblyState    = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType      = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology   = TABLE(vk_topologies, info->input_assembler_state.topology),
+        },
+        .pViewportState         = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1
+        },
+        .pRasterizationState    = &(VkPipelineRasterizationStateCreateInfo){
+            .sType              = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .depthClampEnable   = info->rasterizer_state.depth_clamp_enable ? VK_TRUE : VK_FALSE,
+            .polygonMode        = TABLE(vk_fill_modes, info->rasterizer_state.fill_mode),
+            .cullMode           = TABLE(vk_cull_modes, info->rasterizer_state.cull_mode),
+            .frontFace          = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth          = 1.0f,
+        },
+        .pMultisampleState      = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT
+        },
+        .pDepthStencilState     = &(VkPipelineDepthStencilStateCreateInfo){
+            .sType              = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable    = info->depth_stencil_state.depth_test_enable  ? VK_TRUE : VK_FALSE,
+            .depthWriteEnable   = info->depth_stencil_state.depth_write_enable ? VK_TRUE : VK_FALSE,
+            .depthCompareOp     = TABLE(vk_compare_ops, info->depth_stencil_state.depth_compare_op),
+        },
+        .pColorBlendState       = &(VkPipelineColorBlendStateCreateInfo){
+            .sType              = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount    = attachments->color_attachments_count,
+            .pAttachments       = color_blends,
+        },
+        .pDynamicState          = &(VkPipelineDynamicStateCreateInfo){
+            .sType              = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount  = 2,
+            .pDynamicStates     = (VkDynamicState[]){VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR},
+        },
+        .layout                 = hardware->pipeline_layout,
+        .basePipelineIndex      = -1,
+    }, NULL, &pipeline->pipeline) != VK_SUCCESS) { free(pipeline); return NULL; }
 
-    free(formats_aux_array); free(color_blend_attachments);
     return pipeline;
-
-_fail: free(formats_aux_array); free(color_blend_attachments); fnd_gfx_free_pipeline(pipeline); return NULL;
 }
 
 void fnd_gfx_free_pipeline(fnd_gfx_pipeline* pipeline) {
     if (!pipeline) return;
-    vkDestroyPipeline(pipeline->owning_hardware->logical_device, pipeline->pipeline, NULL);
-    vkDestroyPipelineLayout(pipeline->owning_hardware->logical_device, pipeline->layout, NULL);
+    vkDestroyPipeline(pipeline->hardware->device, pipeline->pipeline, NULL);
     free(pipeline);
+}
+
+// ===========================
+// General Commands
+
+typedef struct use_scope {
+    VkPipelineStageFlags2   stages;
+    VkAccessFlags2          access;
+    VkImageLayout           layout;
+} use_scope;
+
+// Uses not executed by the domain get no stages, timelines order them
+static use_scope use_to_vk(fnd_gfx_use use, fnd_gfx_command_domain domain) {
+    const int graphics = domain == fnd_gfx_command_domain_graphics;
+    const VkPipelineStageFlags2 shaders = graphics ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0;
+
+    use_scope s = {VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_UNDEFINED};
+    switch (use) {
+    case fnd_gfx_use_none:
+        break;
+    case fnd_gfx_use_copy_source:
+        s = (use_scope){VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}; break;
+    case fnd_gfx_use_copy_target:
+        s = (use_scope){VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}; break;
+    case fnd_gfx_use_shader_read:
+        s = (use_scope){shaders, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL}; break;
+    case fnd_gfx_use_shader_read_write:
+        s = (use_scope){shaders, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL}; break;
+    case fnd_gfx_use_color_attachment:
+        s = (use_scope){
+            graphics ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : 0,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL
+        }; break;
+    case fnd_gfx_use_depth_stencil_attachment:
+        s = (use_scope){
+            graphics ? VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT : 0,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL
+        }; break;
+    case fnd_gfx_use_present:
+        s.layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; break;
+    default: assert(0 && "Invalid fnd_gfx_use!");
+    }
+
+    if (!s.stages) s.access = VK_ACCESS_2_NONE;
+    return s;
+}
+
+// A side without stages borrows the other side's stages, so the barrier and its layout transition
+// chain to timeline waits and signals (ALL_COMMANDS); an empty scope would leave the transition unordered
+static void use_scopes(fnd_gfx_command_domain domain, fnd_gfx_use before, fnd_gfx_use after, use_scope* src, use_scope* dst) {
+    *src = use_to_vk(before, domain);
+    *dst = use_to_vk(after,  domain);
+    if (!src->stages && !dst->stages) src->stages = dst->stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    else if (!src->stages)            src->stages = dst->stages;
+    else if (!dst->stages)            dst->stages = src->stages;
+}
+
+void fnd_gfx_cmd_use_buffer(fnd_gfx_commands* commands, fnd_gfx_buffer* buffer, fnd_gfx_use before, fnd_gfx_use after) {
+    assert(after != fnd_gfx_use_none && before != fnd_gfx_use_present && after != fnd_gfx_use_present);
+    use_scope src, dst; use_scopes(commands->domain, before, after, &src, &dst);
+
+    vkCmdPipelineBarrier2(commands->buffer, &(VkDependencyInfo){
+        .sType                      = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount   = 1,
+        .pBufferMemoryBarriers      = &(VkBufferMemoryBarrier2){
+            .sType                  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask           = src.stages,
+            .srcAccessMask          = src.access,
+            .dstStageMask           = dst.stages,
+            .dstAccessMask          = dst.access,
+            .srcQueueFamilyIndex    = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex    = VK_QUEUE_FAMILY_IGNORED,
+            .buffer                 = buffer->buffer,
+            .offset                 = 0,
+            .size                   = VK_WHOLE_SIZE,
+        },
+    });
+}
+
+void fnd_gfx_cmd_use_texture(fnd_gfx_commands* commands, fnd_gfx_texture* texture, fnd_gfx_use before, fnd_gfx_use after) {
+    assert(after != fnd_gfx_use_none);
+    assert((before != fnd_gfx_use_present && after != fnd_gfx_use_present) || texture->external);
+    use_scope src, dst; use_scopes(commands->domain, before, after, &src, &dst);
+
+    vkCmdPipelineBarrier2(commands->buffer, &(VkDependencyInfo){
+        .sType                      = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount    = 1,
+        .pImageMemoryBarriers       = &(VkImageMemoryBarrier2){
+            .sType                  = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask           = src.stages,
+            .srcAccessMask          = src.access,
+            .dstStageMask           = dst.stages,
+            .dstAccessMask          = dst.access,
+            .oldLayout              = src.layout,
+            .newLayout              = dst.layout,
+            .srcQueueFamilyIndex    = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex    = VK_QUEUE_FAMILY_IGNORED,
+            .image                  = texture->image,
+            .subresourceRange       = {format_aspects(texture->format), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+        },
+    });
+}
+
+void fnd_gfx_cmd_write_constants(fnd_gfx_commands* commands, uint32_t offset, uint32_t bytes, const void* data) {
+    assert(commands->domain != fnd_gfx_command_domain_transfer);
+    assert(offset % 4 == 0 && bytes % 4 == 0 && bytes && offset + bytes <= FND_GFX_MAX_CONSTANTS_BYTES);
+    vkCmdPushConstants(commands->buffer, commands->hardware->pipeline_layout, VK_SHADER_STAGE_ALL, offset, bytes, data);
 }
 
 // ===========================
 // Transfer Commands
 
-void fnd_gfx_tcmd_copy_staging_to_buffer(
-    fnd_gfx_staging*     staging,
-    fnd_gfx_buffer*             target_buffer,
-    uint64_t                staging_region_offset,
-    uint64_t                buffer_write_region_offset,
-    uint64_t                buffer_write_region_size
-) {
-    VkBufferCopy copy_region = {
-        .srcOffset  = staging_region_offset,
-        .size       = buffer_write_region_size,
-        .dstOffset  = buffer_write_region_offset
-    };
-
-    vkCmdCopyBuffer(
-        recording_state_commands->command_buffer, 
-        staging->buffer, 
-        target_buffer->buffer, 
-        1, &copy_region
-    );
+// Staging needs no use declarations, writes into it are ordered against
+// earlier copies on the queue and made visible to the host and later copies
+static void staging_write_barrier(fnd_gfx_commands* commands, int after_write) {
+    vkCmdPipelineBarrier2(commands->buffer, &(VkDependencyInfo){
+        .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers    = &(VkMemoryBarrier2){
+            .sType          = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask   = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .srcAccessMask  = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask   = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | (after_write ? VK_PIPELINE_STAGE_2_HOST_BIT : 0),
+            .dstAccessMask  = after_write ? VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        },
+    });
 }
 
-void fnd_gfx_tcmd_copy_staging_to_texture(
-    fnd_gfx_staging*     staging,
-    fnd_gfx_texture*            target_texture,
-    uint64_t                staging_region_offset,
-    fnd_gfx_texture_dimensions  texture_write_region_offset,
-    fnd_gfx_texture_dimensions  texture_write_region_size
+#ifndef NDEBUG
+// Spec: region inside the mip, offsets and sizes in queue granularity (zero: whole mip) unless reaching the mip edge,
+// staging range inside staging, staging offset aligned to texel (4 for depth)
+static int texture_copy_valid(
+    const fnd_gfx_commands* commands, const fnd_gfx_texture* texture, const fnd_gfx_staging* staging,
+    uint64_t staging_offset, fnd_gfx_texture_region region
 ) {
-    VkImageMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = target_texture->image,
-        .subresourceRange = {
-            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel   = 0,
-            .levelCount     = target_texture->mip_levels,
-            .baseArrayLayer = 0,
-            .layerCount     = target_texture->layers,
-        },
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+    if (region.mip_level >= texture->mip_levels || region.array_layer >= texture->layers) return 0;
+
+    VkExtent3D g          = commands->hardware->copy_granularity[commands->domain];
+    uint32_t   offset [3] = {region.offset.width, region.offset.height, region.offset.depth};
+    uint32_t   size   [3] = {region.size.width,   region.size.height,   region.size.depth};
+    uint32_t   grain  [3] = {g.width, g.height, g.depth};
+    uint32_t   extent [3] = {
+        max_u32(texture->dimensions.width  >> region.mip_level, 1),
+        max_u32(texture->dimensions.height >> region.mip_level, 1),
+        max_u32(texture->dimensions.depth  >> region.mip_level, 1),
     };
 
-    vkCmdPipelineBarrier(
-        recording_state_commands->command_buffer,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0, 0, NULL, 0, NULL,
-        1, &barrier
-    );
+    for (int i = 0; i < 3; i++) {
+        if (!size[i] || offset[i] > extent[i] || size[i] > extent[i] - offset[i]) return 0;
+        int edge = offset[i] + size[i] == extent[i];
+        if (!grain[i] && (offset[i] || !edge))                                      return 0;
+        if (grain[i] && (offset[i] % grain[i] || (size[i] % grain[i] && !edge)))     return 0;
+    }
 
-    VkBufferImageCopy region = {
-        .bufferOffset       = staging_region_offset,
-        .bufferRowLength    = 0,
-        .bufferImageHeight  = 0,
+    uint64_t texel = fnd_gfx_texture_format_get_pixel_bytes(texture->format);
+    uint64_t align = format_aspects(texture->format) & VK_IMAGE_ASPECT_DEPTH_BIT ? 4 : texel;
+    uint64_t bytes = (uint64_t)size[0] * size[1] * size[2] * texel;   // cannot overflow, sizes are within hardware image extents
+    return staging_offset % align == 0 && staging_offset <= staging->bytes && bytes <= staging->bytes - staging_offset;
+}
+#endif
 
-        .imageSubresource.aspectMask        = VK_IMAGE_ASPECT_COLOR_BIT,
-        .imageSubresource.mipLevel          = 0,
-        .imageSubresource.baseArrayLayer    = 0,
-        .imageSubresource.layerCount        = 1,
-
-        .imageOffset = {
-            texture_write_region_offset.width,
-            texture_write_region_offset.height,
-            texture_write_region_offset.depth
-        },
-
-        .imageExtent = {
-            texture_write_region_size.width,
-            texture_write_region_size.height,
-            texture_write_region_size.depth
-        }
+static VkBufferImageCopy texture_region_to_vk(const fnd_gfx_texture* texture, uint64_t buffer_offset, fnd_gfx_texture_region region) {
+    return (VkBufferImageCopy){
+        .bufferOffset       = buffer_offset,
+        .imageSubresource   = {format_aspects(texture->format) & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                               region.mip_level, region.array_layer, 1},
+        .imageOffset        = {(int32_t)region.offset.width, (int32_t)region.offset.height, (int32_t)region.offset.depth},
+        .imageExtent        = {region.size.width, region.size.height, region.size.depth},
     };
+}
 
-    vkCmdCopyBufferToImage(
-        recording_state_commands->command_buffer,
-        staging->buffer,
-        target_texture->image,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        1, &region
-    );
+void fnd_gfx_tcmd_copy_staging_to_buffer(
+    fnd_gfx_commands* commands, fnd_gfx_staging* source, fnd_gfx_buffer* target,
+    uint64_t source_offset, uint64_t target_offset, uint64_t bytes
+) {
+    assert(target->usage & fnd_gfx_buffer_usage_copy_target);
+    assert(bytes && source_offset + bytes <= source->bytes && target_offset + bytes <= target->bytes);
+    vkCmdCopyBuffer(commands->buffer, source->buffer, target->buffer, 1, &(VkBufferCopy){source_offset, target_offset, bytes});
+}
+
+void fnd_gfx_tcmd_copy_buffer_to_staging(
+    fnd_gfx_commands* commands, fnd_gfx_buffer* source, fnd_gfx_staging* target,
+    uint64_t source_offset, uint64_t target_offset, uint64_t bytes
+) {
+    assert(source->usage & fnd_gfx_buffer_usage_copy_source);
+    assert(bytes && source_offset + bytes <= source->bytes && target_offset + bytes <= target->bytes);
+    staging_write_barrier(commands, 0);
+    vkCmdCopyBuffer(commands->buffer, source->buffer, target->buffer, 1, &(VkBufferCopy){source_offset, target_offset, bytes});
+    staging_write_barrier(commands, 1);
 }
 
 void fnd_gfx_tcmd_copy_buffer_to_buffer(
-    fnd_gfx_buffer*             source_buffer,
-    fnd_gfx_buffer*             target_buffer,
-    uint64_t                source_region_offset,
-    uint64_t                target_region_offset,
-    uint64_t                target_region_size
+    fnd_gfx_commands* commands, fnd_gfx_buffer* source, fnd_gfx_buffer* target,
+    uint64_t source_offset, uint64_t target_offset, uint64_t bytes
 ) {
-    VkBufferCopy copy_region = {
-        .srcOffset  = source_region_offset,
-        .size       = target_region_size,
-        .dstOffset  = target_region_offset
-    };
+    assert((source->usage & fnd_gfx_buffer_usage_copy_source) && (target->usage & fnd_gfx_buffer_usage_copy_target));
+    assert(bytes && source_offset + bytes <= source->bytes && target_offset + bytes <= target->bytes);
+    vkCmdCopyBuffer(commands->buffer, source->buffer, target->buffer, 1, &(VkBufferCopy){source_offset, target_offset, bytes});
+}
 
-    vkCmdCopyBuffer(
-        recording_state_commands->command_buffer, 
-        source_buffer->buffer, 
-        target_buffer->buffer, 
-        1, &copy_region
-    );
+void fnd_gfx_tcmd_copy_staging_to_texture(
+    fnd_gfx_commands* commands, fnd_gfx_staging* source, fnd_gfx_texture* target,
+    uint64_t source_offset, fnd_gfx_texture_region target_region
+) {
+    assert(target->usage & fnd_gfx_texture_usage_copy_target);
+    assert(texture_copy_valid(commands, target, source, source_offset, target_region));
+    VkBufferImageCopy region = texture_region_to_vk(target, source_offset, target_region);
+    vkCmdCopyBufferToImage(commands->buffer, source->buffer, target->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+
+void fnd_gfx_tcmd_copy_texture_to_staging(
+    fnd_gfx_commands* commands, fnd_gfx_texture* source, fnd_gfx_staging* target,
+    fnd_gfx_texture_region source_region, uint64_t target_offset
+) {
+    assert(source->usage & fnd_gfx_texture_usage_copy_source);
+    assert(texture_copy_valid(commands, source, target, target_offset, source_region));
+    VkBufferImageCopy region = texture_region_to_vk(source, target_offset, source_region);
+    staging_write_barrier(commands, 0);
+    vkCmdCopyImageToBuffer(commands->buffer, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->buffer, 1, &region);
+    staging_write_barrier(commands, 1);
 }
 
 // ===========================
 // Graphics Commands
 
-static inline VkAttachmentLoadOp fnd_gfx_to_vk_load_op(fnd_gfx_load_op op) {
-    switch (op) {
-        case fnd_gfx_load_op_load:       return VK_ATTACHMENT_LOAD_OP_LOAD;
-        case fnd_gfx_load_op_clear:      return VK_ATTACHMENT_LOAD_OP_CLEAR;
-        case fnd_gfx_load_op_dont_care:  return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        default: assert(0 && "Invalid fnd_gfx_load_op!");
-    } return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-}
-
-static inline VkAttachmentStoreOp fnd_gfx_to_vk_store_op(fnd_gfx_store_op op) {
-    switch (op) {
-        case fnd_gfx_store_op_store:     return VK_ATTACHMENT_STORE_OP_STORE;
-        case fnd_gfx_store_op_dont_care: return VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        default: assert(0 && "Invalid fnd_gfx_store_op!");
-    } return VK_ATTACHMENT_STORE_OP_DONT_CARE;
-}
-
-VkRenderingAttachmentInfo fnd_gfx_to_vk_rendering_attachment(fnd_gfx_gcmd_rendering_attachment_info* info, int depth) {
-    return (VkRenderingAttachmentInfo){
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .clearValue.color.float32[0] = info->clear_color.r,
-        .clearValue.color.float32[1] = info->clear_color.g,
-        .clearValue.color.float32[2] = info->clear_color.b,
-        .clearValue.color.float32[3] = info->clear_color.a,
-        .imageLayout        = depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .imageView          = info->texture->view,
-        .loadOp             = fnd_gfx_to_vk_load_op(info->load_op),
-        .storeOp            = fnd_gfx_to_vk_store_op(info->store_op),
-        .resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .resolveImageView   = VK_NULL_HANDLE,
-        .resolveMode        = 0
+static VkRenderingAttachmentInfo rendering_attachment_to_vk(const fnd_gfx_gcmd_rendering_attachment_info* info, int depth) {
+    VkRenderingAttachmentInfo attachment = {
+        .sType          = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView      = info->texture->attachment_view,
+        .imageLayout    = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp         = TABLE(vk_load_ops,  info->load_op),
+        .storeOp        = TABLE(vk_store_ops, info->store_op),
     };
+    if (depth) attachment.clearValue.depthStencil = (VkClearDepthStencilValue){info->clear_depth, info->clear_stencil};
+    else       attachment.clearValue.color = (VkClearColorValue){{info->clear_color.r, info->clear_color.g, info->clear_color.b, info->clear_color.a}};
+    return attachment;
 }
 
-void fnd_gfx_gcmd_begin_rendering(fnd_gfx_gcmd_rendering_info* info) {
-    VkRenderingAttachmentInfo* color_infos = malloc(info->color_attachments_count * sizeof(VkRenderingAttachmentInfo));
-    if (!color_infos) return; for (uint32_t i = 0; i < info->color_attachments_count; i++) {
-        color_infos[i] = fnd_gfx_to_vk_rendering_attachment(&info->color_attachments[i], 0);
+void fnd_gfx_gcmd_begin_rendering(fnd_gfx_commands* commands, const fnd_gfx_gcmd_rendering_info* info) {
+    assert(commands->domain == fnd_gfx_command_domain_graphics);
+    assert(info->color_attachments_count <= FND_GFX_MAX_COLOR_ATTACHMENTS);
+
+    VkRenderingAttachmentInfo colors[FND_GFX_MAX_COLOR_ATTACHMENTS];
+    for (uint32_t i = 0; i < info->color_attachments_count; i++) {
+        assert(info->color_attachments[i].texture->attachment_view && "Texture is not an attachment!");
+        colors[i] = rendering_attachment_to_vk(&info->color_attachments[i], 0);
     }
-    
-    VkRenderingAttachmentInfo depth_info;
-    if (info->depth_stencil_attachment) depth_info = fnd_gfx_to_vk_rendering_attachment(info->depth_stencil_attachment, 1);
 
-    recording_state_commands->owning_hardware->vkCmdBeginRenderingKHR(
-        recording_state_commands->command_buffer, &(VkRenderingInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .layerCount             = 1,
-            .colorAttachmentCount   = info->color_attachments_count,
-            .pColorAttachments      = color_infos,
-            .pDepthAttachment       = info->depth_stencil_attachment ? &depth_info : NULL,
-            .pStencilAttachment     = info->depth_stencil_attachment ? &depth_info : NULL,
-            .renderArea = (VkRect2D){
-                .offset = {info->area_offset_x, info->area_offset_y},
-                .extent = {info->area_width, info->area_height}
-            }
-        }
-    );
+    VkRenderingAttachmentInfo depth   = {0};
+    VkImageAspectFlags        aspects = 0;
+    if (info->depth_stencil_attachment) {
+        assert(info->depth_stencil_attachment->texture->attachment_view && "Texture is not an attachment!");
+        depth   = rendering_attachment_to_vk(info->depth_stencil_attachment, 1);
+        aspects = format_aspects(info->depth_stencil_attachment->texture->format);
+    }
 
-    free(color_infos);
+    vkCmdBeginRendering(commands->buffer, &(VkRenderingInfo){
+        .sType                  = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea             = {{(int32_t)info->area_offset_x, (int32_t)info->area_offset_y}, {info->area_width, info->area_height}},
+        .layerCount             = 1,
+        .colorAttachmentCount   = info->color_attachments_count,
+        .pColorAttachments      = colors,
+        .pDepthAttachment       = aspects & VK_IMAGE_ASPECT_DEPTH_BIT   ? &depth : NULL,
+        .pStencilAttachment     = aspects & VK_IMAGE_ASPECT_STENCIL_BIT ? &depth : NULL,
+    });
 }
 
-void fnd_gfx_gcmd_finish_rendering() {
-    recording_state_commands->owning_hardware->vkCmdEndRenderingKHR(
-        recording_state_commands->command_buffer
-    );
+void fnd_gfx_gcmd_finish_rendering(fnd_gfx_commands* commands) {
+    assert(commands->domain == fnd_gfx_command_domain_graphics);
+    vkCmdEndRendering(commands->buffer);
 }
 
-void fnd_gfx_gcmd_bind_graphics_pipeline(fnd_gfx_pipeline* pipeline) {
-    vkCmdBindPipeline(
-        recording_state_commands->command_buffer,
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        pipeline->pipeline
-    );
-    
-    vkCmdBindDescriptorSets(
-        recording_state_commands->command_buffer,
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        pipeline->layout,
-        0, 1, &pipeline->owning_hardware->bindless_descriptor,
-        0, NULL
-    );
-}
-
-void fnd_gfx_gcmd_write_constants(
-    fnd_gfx_pipeline*    pipeline, 
-    fnd_gfx_shader_stage stage, 
-    uint32_t         offset,
-    uint32_t         bytes, 
-    void*            data
-) {
-    vkCmdPushConstants(
-        recording_state_commands->command_buffer,
-        pipeline->layout,
-        fnd_gfx_to_vk_shader_stage(stage),
-        pipeline->constants_offset[stage] + offset, bytes, data
-    );
+void fnd_gfx_gcmd_bind_graphics_pipeline(fnd_gfx_commands* commands, fnd_gfx_pipeline* pipeline) {
+    assert(commands->domain == fnd_gfx_command_domain_graphics && pipeline->hardware == commands->hardware);
+    vkCmdBindPipeline(commands->buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
 }
 
 void fnd_gfx_gcmd_draw(
-    uint32_t vertices_base,
-    uint32_t vertices_count,
-    uint32_t instances_base,
-    uint32_t instances_count
+    fnd_gfx_commands* commands,
+    uint32_t vertices_base, uint32_t vertices_count,
+    uint32_t instances_base, uint32_t instances_count
 ) {
-    vkCmdDraw(
-        recording_state_commands->command_buffer,
-        (uint32_t)vertices_count,
-        (uint32_t)instances_count,
-        (uint32_t)vertices_base,
-        (uint32_t)instances_base
-    );
+    assert(commands->domain == fnd_gfx_command_domain_graphics);
+    vkCmdDraw(commands->buffer, vertices_count, instances_count, vertices_base, instances_base);
 }
 
-void fnd_gfx_gcmd_set_scissors(
-    int32_t root_x,  int32_t  root_y,
-    uint32_t width,  uint32_t height
-) {
-    vkCmdSetScissor(recording_state_commands->command_buffer, 0, 1, &(VkRect2D){
-        .offset = {root_x, root_y},
-        .extent = {width, height}
-    });
+void fnd_gfx_gcmd_set_scissors(fnd_gfx_commands* commands, uint32_t root_x, uint32_t root_y, uint32_t width, uint32_t height) {
+    assert(commands->domain == fnd_gfx_command_domain_graphics);
+    vkCmdSetScissor(commands->buffer, 0, 1, &(VkRect2D){{(int32_t)root_x, (int32_t)root_y}, {width, height}});
 }
 
-void fnd_gfx_gcmd_set_viewport(
-    int32_t root_x,  int32_t  root_y,
-    uint32_t width,  uint32_t height
-) {
-    vkCmdSetViewport(recording_state_commands->command_buffer, 0, 1, &(VkViewport){
-        .x        = (float)root_x,
-        .y        = (float)root_y,
-        .width    = (float)width,
-        .height   = (float)height,
-        .minDepth = 0.0f,
-        .maxDepth = 1.0f
-    });
-}
-
-// ===========================
-// Windowing Platform
-
-#define GLFW_INCLUDE_VULKAN
-#include <GLFW/glfw3.h>
-
-typedef struct swapchain_support_details {
-    VkSurfaceCapabilitiesKHR capabilities;
-
-    uint32_t                 formats_count;
-    VkSurfaceFormatKHR*      formats;
-
-    uint32_t                 present_modes_count;
-    VkPresentModeKHR*        present_modes;
-} swapchain_support_details;
-
-swapchain_support_details get_swapchain_support_details(VkPhysicalDevice device, VkSurfaceKHR surface) {
-    swapchain_support_details details = {0};
-
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device, surface, &details.capabilities);
-
-    vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &details.formats_count, 0);
-    if (details.formats_count != 0) {
-        details.formats = malloc(details.formats_count * sizeof(VkSurfaceFormatKHR));
-        vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &details.formats_count, details.formats);
-    }
-
-    vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &details.present_modes_count, 0);
-    if (details.present_modes_count != 0) {
-        details.present_modes = malloc(details.present_modes_count * sizeof(VkPresentModeKHR));
-        vkGetPhysicalDeviceSurfacePresentModesKHR(device, surface, &details.present_modes_count, details.present_modes);
-    }
-
-    return details;
-}
-
-void free_swapchain_support_details(swapchain_support_details details) {
-    free(details.present_modes);
-    free(details.formats);
-}
-
-int windowing_platform_init(fnd_gfx_library* library) {
-    return glfwInit() == GLFW_TRUE;
-}
-
-void windowing_platform_term(fnd_gfx_library* library) {
-    glfwTerminate();
-}
-
-int windowing_platform_get_required_extensions(fnd_gfx_library* library, uint32_t* count, const char*** names) {
-    *names = glfwGetRequiredInstanceExtensions(count); return 1;
-}
-
-int windowing_platform_query_presentation_support(fnd_gfx_library* library, VkPhysicalDevice device) {
-    VkSurfaceKHR surface; void* other_data_storage; 
-    if (!windowing_platform_create_test_surface(library, &surface, &other_data_storage)) return 0;
-    swapchain_support_details details = get_swapchain_support_details(device, surface);
-
-    int result = 1;
-    if (details.formats_count == 0)       result = 0;
-    if (details.present_modes_count == 0) result = 0;
-
-    free_swapchain_support_details(details);
-    windowing_platform_free_test_surface(library, surface, other_data_storage);
-
-    return result;
-}
-
-int windowing_platform_create_test_surface(fnd_gfx_library* library, VkSurfaceKHR* surface, void** other_data_storage) {
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API); glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    GLFWwindow* test_window = glfwCreateWindow(100, 100, "Vulkan test window", NULL, NULL);
-    if (!test_window) return 0;
-
-    VkSurfaceKHR srf; if (glfwCreateWindowSurface(library->instance, test_window, 0, &srf) != VK_SUCCESS) {
-        glfwDestroyWindow(test_window); return 0;
-    }
-
-    *surface            = srf;
-    *other_data_storage = test_window;
-    return 1;
-}
-
-void windowing_platform_free_test_surface(fnd_gfx_library* library, VkSurfaceKHR surface, void* other_data_return) {
-    vkDestroySurfaceKHR(library->instance, surface, 0); 
-    glfwDestroyWindow((GLFWwindow*)other_data_return);
-}
-
-// ===========================
-// Window Physical Device Queries
-
-uint32_t clamp_u32(uint32_t v, uint32_t min, uint32_t max) {
-    if (v < min) v = min;
-    if (v > max) v = max;
-    return v;
-}
-
-uint32_t min_u32(uint32_t l, uint32_t r) {
-    return l < r ? l : r;
-}
-
-uint32_t max_u32(uint32_t l, uint32_t r) {
-    return l > r ? l : r;
-}
-
-typedef struct window_swapchain_settings {
-    VkSurfaceFormatKHR              format;
-    VkPresentModeKHR                presentation;
-    VkExtent2D                      extend;
-    uint32_t                        image_count;
-    VkSurfaceTransformFlagBitsKHR   pretransform;
-} window_swapchain_settings;
-
-static window_swapchain_settings pick_window_swapchain_settings(
-    VkPhysicalDevice    device,
-    VkSurfaceKHR        surface,
-    int                 window_framebuffer_width, 
-    int                 window_framebuffer_height,
-    uint32_t            desired_images_count
-) {
-    swapchain_support_details details = get_swapchain_support_details(device, surface);
-
-    // Pick best surface format
-    VkSurfaceFormatKHR format = details.formats[0];
-    for (uint32_t i = 0; i < details.formats_count; i++) {
-        if (details.formats[i].format == VK_FORMAT_B8G8R8A8_SRGB && details.formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            format = details.formats[i];
-        }
-    }
-
-    // Pick best presentation mode
-    VkPresentModeKHR presentation = VK_PRESENT_MODE_FIFO_KHR; // guaranteed
-    for (uint32_t i = 0; i < details.present_modes_count; i++) {
-        if (details.present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
-            presentation = VK_PRESENT_MODE_MAILBOX_KHR;
-        }
-    }
-
-    // Pick swapchain extend
-    VkExtent2D extend;
-    if (details.capabilities.currentExtent.width != UINT32_MAX) extend = details.capabilities.currentExtent;
-    else {
-        extend = (VkExtent2D){
-            (uint32_t)(window_framebuffer_width),
-            (uint32_t)(window_framebuffer_height)
-        };
-
-        extend.width  = clamp_u32(extend.width,  details.capabilities.minImageExtent.width,  details.capabilities.maxImageExtent.width);
-        extend.height = clamp_u32(extend.height, details.capabilities.minImageExtent.height, details.capabilities.maxImageExtent.height);
-    }
-
-    // Swapchain images count
-    uint32_t image_count = desired_images_count; 
-    image_count = max_u32(image_count, details.capabilities.minImageCount);                                         // minimal limit
-    if (details.capabilities.maxImageCount) image_count = min_u32(image_count, details.capabilities.maxImageCount); // maximal limit (if exists)
-
-    free_swapchain_support_details(details);
-
-    return (window_swapchain_settings){
-        .format         = format,
-        .presentation   = presentation,
-        .extend         = extend,
-        .image_count    = image_count,
-        .pretransform   = details.capabilities.currentTransform
-    };
+void fnd_gfx_gcmd_set_viewport(fnd_gfx_commands* commands, int32_t root_x, int32_t root_y, uint32_t width, uint32_t height) {
+    assert(commands->domain == fnd_gfx_command_domain_graphics);
+    vkCmdSetViewport(commands->buffer, 0, 1, &(VkViewport){(float)root_x, (float)root_y, (float)width, (float)height, 0.0f, 1.0f});
 }
 
 // ===========================
 // Window
 
-typedef struct swapchain_pack {
-    uint32_t                width;
-    uint32_t                height;
-    VkSwapchainKHR          swapchain;
-    uint32_t                attachments_count;
-    fnd_gfx_texture*        attachments_array;
-    VkCommandBuffer*        transition;         // Transition i'th attachments format for presentation
-    fnd_gfx_texture_format  color_format;
-    uint32_t                semaphores_count;
-    uint32_t                semaphores_iter;
-    VkSemaphore*            acquire_semaphores;
-    VkSemaphore*            present_semaphores;
-} swapchain_pack;
-
-typedef struct retired_swapchain {
-    uint64_t            target_timeline;    // Padded target value that must be hit to ensure presentation is truly finished
-    swapchain_pack      retired_pack;       // Retired swapchain, enqueued for deletion
-} retired_swapchain;
-
 struct fnd_gfx_window {
-    fnd_gfx_hardware*   owning_hardware;    // The hardware
-    GLFWwindow*         window;             // GLFW window handle
-    VkSurfaceKHR        surface;            // Window surface object
-    uint64_t            present_timepoint;  // Last present call present timeline signal
-    VkSemaphore         present_timeline;   // Allows safe erase of retired swapchains
-    VkCommandPool       transitions_pool;   // Allocs swapchain transition buffers (graphics domain)
-    uint32_t            attachments;        // Desired color attachments
-    swapchain_pack      swapchain;          // Current non-retired swapchain
-    uint32_t            retired_capacity;   // Circular buffer capacity
-    uint32_t            retired_first;      // Circular buffer first retired swapchain (queue behavior)
-    uint32_t            retired_count;      // Circular buffer objects count
-    retired_swapchain*  retired;            // Circular buffer memory
-    float               scroll_input;       // Window scroll input from callback
+    fnd_gfx_hardware*   hardware;
+    GLFWwindow*         window;
+    VkSurfaceKHR        surface;
+    VkSurfaceFormatKHR  surface_format;     // picked once, stable across rebuilds
+    VkPresentModeKHR    present_mode;
+    uint32_t            desired_images;
+    int                 needs_rebuild;      // resized or out of date
+    float               scroll;             // accumulated since last acquire
+
+    // Swapchain, rebuilt on resize
+    VkSwapchainKHR      swapchain;
+    uint32_t            width, height;
+    uint32_t            image_count;
+    fnd_gfx_texture     images            [WINDOW_MAX_IMAGES];
+    VkSemaphore         present_semaphores[WINDOW_MAX_IMAGES];  // per image, reusable once image is acquired again
+
+    // Acquire semaphores, slot is reusable once acquire_timeline passed its value
+    VkSemaphore         acquire_timeline;
+    uint64_t            acquire_count;
+    VkSemaphore         acquire_semaphores[WINDOW_ACQUIRE_SLOTS];
+    uint64_t            acquire_values    [WINDOW_ACQUIRE_SLOTS];
 };
 
-// Returns non-zero at success, can recreate, retires current swapchain
-int  create_swapchain(fnd_gfx_window* window);
-void retire_swapchain(fnd_gfx_window* window);
-void safe_free_retired_swapchains(fnd_gfx_window* window, int force);
-
-// Window-GLFW input callbacks
-
-void window_resized_callback(GLFWwindow* platform_window, int width, int height) {
+static void window_scroll_callback(GLFWwindow* platform_window, double xoffset, double yoffset) {
+    (void)xoffset;
     fnd_gfx_window* window = glfwGetWindowUserPointer(platform_window);
-    if (window->swapchain.width != (uint32_t)width || window->swapchain.height != (uint32_t)height) create_swapchain(window);
+    window->scroll += (float)yoffset;
 }
 
-void window_scroll_callback(GLFWwindow* platform_window, double xoffset, double yoffset) {
+static void window_framebuffer_callback(GLFWwindow* platform_window, int width, int height) {
+    (void)width; (void)height;
     fnd_gfx_window* window = glfwGetWindowUserPointer(platform_window);
-    window->scroll_input = yoffset;
+    window->needs_rebuild = 1;
 }
 
-// Window Creation
+// Requires idle hardware
+static void window_release_images(fnd_gfx_window* window) {
+    VkDevice device = window->hardware->device;
+    for (uint32_t i = 0; i < window->image_count; i++) {
+        vkDestroyImageView(device, window->images[i].attachment_view, NULL);
+        vkDestroySemaphore(device, window->present_semaphores[i], NULL);
+    }
+    window->image_count = 0;
+    window->width = window->height = 0;
+}
+
+// Returns 1 when ready, 0 when nothing can be presented (zero size), -1 on failure
+static int window_rebuild(fnd_gfx_window* window) {
+    fnd_gfx_hardware* hardware = window->hardware;
+    VkDevice          device   = hardware->device;
+
+    // Rebuilds are rare, idle hardware makes retiring the old swapchain trivially safe
+    if (!fnd_gfx_hardware_wait_idle(hardware)) return -1;
+    window_release_images(window);
+
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(hardware->physical_device, window->surface, &caps) != VK_SUCCESS) return -1;
+
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        int fw, fh; glfwGetFramebufferSize(window->window, &fw, &fh);
+        extent.width  = max_u32(caps.minImageExtent.width,  min_u32((uint32_t)fw, caps.maxImageExtent.width));
+        extent.height = max_u32(caps.minImageExtent.height, min_u32((uint32_t)fh, caps.maxImageExtent.height));
+    }
+
+    VkSwapchainKHR old = window->swapchain;
+    window->swapchain  = VK_NULL_HANDLE;
+
+    if (extent.width == 0 || extent.height == 0) {
+        vkDestroySwapchainKHR(device, old, NULL);
+        return 0;   // minimized, retried on next acquire
+    }
+
+    uint32_t images = max_u32(window->desired_images, caps.minImageCount);
+    if (caps.maxImageCount) images = min_u32(images, caps.maxImageCount);
+    images = min_u32(images, WINDOW_MAX_IMAGES);
+
+    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    while (!(caps.supportedCompositeAlpha & alpha) && alpha < VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) alpha <<= 1;
+
+    uint32_t families[2] = {hardware->domain_family[fnd_gfx_command_domain_graphics], hardware->present_family};
+    int      concurrent  = families[0] != families[1];
+
+    VkResult result = vkCreateSwapchainKHR(device, &(VkSwapchainCreateInfoKHR){
+        .sType                  = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface                = window->surface,
+        .minImageCount          = images,
+        .imageFormat            = window->surface_format.format,
+        .imageColorSpace        = window->surface_format.colorSpace,
+        .imageExtent            = extent,
+        .imageArrayLayers       = 1,
+        .imageUsage             = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageSharingMode       = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount  = concurrent ? 2 : 0,
+        .pQueueFamilyIndices    = families,
+        .preTransform           = caps.currentTransform,
+        .compositeAlpha         = alpha,
+        .presentMode            = window->present_mode,
+        .clipped                = VK_TRUE,
+        .oldSwapchain           = old,
+    }, NULL, &window->swapchain);
+    vkDestroySwapchainKHR(device, old, NULL);
+    if (result != VK_SUCCESS) { window->swapchain = VK_NULL_HANDLE; return -1; }
+
+    VkImage  swapchain_images[WINDOW_MAX_IMAGES];
+    uint32_t count = WINDOW_MAX_IMAGES;
+    if (vkGetSwapchainImagesKHR(device, window->swapchain, &count, swapchain_images) != VK_SUCCESS) goto _fail;
+
+    for (uint32_t i = 0; i < count; i++) {
+        VkImageView view = create_view(device, swapchain_images[i], VK_IMAGE_VIEW_TYPE_2D, window->surface_format.format,
+            (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        if (!view) goto _fail;
+
+        window->images[i] = (fnd_gfx_texture){
+            .hardware           = hardware,
+            .image              = swapchain_images[i],
+            .attachment_view    = view,
+            .dimensions         = {extent.width, extent.height, 1},
+            .format             = fnd_format_from_vk(window->surface_format.format),
+            .usage              = fnd_gfx_texture_usage_color_attachment,
+            .mip_levels         = 1,
+            .layers             = 1,
+            .external           = 1,
+        };
+        window->image_count = i + 1;
+
+        if (vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, NULL, &window->present_semaphores[i]) != VK_SUCCESS) {
+            vkDestroyImageView(device, view, NULL); window->image_count = i;
+            goto _fail;
+        }
+    }
+
+    window->width         = extent.width;
+    window->height        = extent.height;
+    window->needs_rebuild = 0;
+    return 1;
+
+_fail:
+    window_release_images(window);
+    vkDestroySwapchainKHR(device, window->swapchain, NULL);
+    window->swapchain = VK_NULL_HANDLE;
+    return -1;
+}
+
+static int window_pick_surface(fnd_gfx_window* window) {
+    VkPhysicalDevice device = window->hardware->physical_device;
+
+    // Format: sRGB color space only (others are HDR / wide gamut), prefer bgra8 srgb, else first expressible format
+    VkSurfaceFormatKHR formats[64]; uint32_t formats_count = 64;
+    VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(device, window->surface, &formats_count, formats);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return 0;
+
+    int found = 0;
+    for (uint32_t i = 0; i < formats_count; i++) {
+        if (formats[i].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || !fnd_format_from_vk(formats[i].format)) continue;
+        int preferred = formats[i].format == VK_FORMAT_B8G8R8A8_SRGB;
+        if (!found || preferred) window->surface_format = formats[i];
+        found = 1;
+        if (preferred) break;
+    }
+    if (!found) return 0;
+
+    // Presentation: prefer mailbox, fifo is guaranteed
+    VkPresentModeKHR modes[16]; uint32_t modes_count = 16;
+    result = vkGetPhysicalDeviceSurfacePresentModesKHR(device, window->surface, &modes_count, modes);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return 0;
+
+    window->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    for (uint32_t i = 0; i < modes_count; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) window->present_mode = modes[i];
+    return 1;
+}
 
 fnd_gfx_window* fnd_gfx_create_window(fnd_gfx_hardware* hardware, const fnd_gfx_window_create_info* info) {
-    fnd_gfx_window* window = malloc(sizeof(fnd_gfx_window)); if (!window) goto _fail;
-    *window = (fnd_gfx_window){.owning_hardware = hardware, .attachments = info->attachments};
+    if (!hardware->present_queue || hardware->domain_family[fnd_gfx_command_domain_graphics] == UINT32_MAX) return NULL;
 
-    // Window
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);   // Ensure no-opengl context
-    glfwWindowHint(GLFW_VISIBLE,    GLFW_TRUE);     // Ensure visible
-    window->window = glfwCreateWindow(info->width, info->height, info->title, 0, 0);
+    fnd_gfx_window* window = calloc(1, sizeof(fnd_gfx_window));
+    if (!window) return NULL;
+    window->hardware       = hardware;
+    window->desired_images = info->image_count;
+    window->needs_rebuild  = 1;
+
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE,    GLFW_TRUE);
+    window->window = glfwCreateWindow((int)info->width, (int)info->height, info->title, NULL, NULL);
     if (!window->window) goto _fail;
 
-    // Set Window Callbacks
-    glfwSetScrollCallback    (window->window, window_scroll_callback);
-    glfwSetWindowSizeCallback(window->window, window_resized_callback);
-    glfwSetWindowUserPointer (window->window, window);  // set glfw payload to owning dgx window
+    glfwSetWindowUserPointer        (window->window, window);
+    glfwSetScrollCallback           (window->window, window_scroll_callback);
+    glfwSetFramebufferSizeCallback  (window->window, window_framebuffer_callback);
 
-    // Surface
-    if (glfwCreateWindowSurface(
-        window->owning_hardware->owning_library->instance, window->window, 0, &window->surface
-    ) != VK_SUCCESS) goto _fail;
+    if (glfwCreateWindowSurface(hardware->library->instance, window->window, NULL, &window->surface) != VK_SUCCESS) goto _fail;
 
-    // Ensure presentation support on surface
-    VkBool32 presentation_supported;
-    vkGetPhysicalDeviceSurfaceSupportKHR(
-        window->owning_hardware->physical_device, 
-        window->owning_hardware->presentation_queue_family,
-        window->surface, 
-        &presentation_supported
-    ); if (!presentation_supported) goto _fail;
+    VkBool32 supported = VK_FALSE;
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(hardware->physical_device, hardware->present_family, window->surface, &supported) != VK_SUCCESS || !supported) goto _fail;
+    if (!window_pick_surface(window)) goto _fail;
 
-    // Presentation semaphore
-    window->present_timepoint = 0;
-    if (vkCreateSemaphore(hardware->logical_device, &(VkSemaphoreCreateInfo){
+    // Acquire synchronization
+    if (vkCreateSemaphore(hardware->device, &(VkSemaphoreCreateInfo){
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        .pNext = &(VkSemaphoreTypeCreateInfoKHR){
-            .sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-            .initialValue  = window->present_timepoint,
-        }
-    }, NULL, &window->present_timeline) != VK_SUCCESS) goto _fail;
+        .pNext = &(VkSemaphoreTypeCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE},
+    }, NULL, &window->acquire_timeline) != VK_SUCCESS) goto _fail;
 
-    // Command pool
-    if (vkCreateCommandPool(hardware->logical_device, &(VkCommandPoolCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = hardware->work_group_queue_family[fnd_gfx_command_domain_graphics],
-        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
-    }, NULL, &window->transitions_pool) != VK_SUCCESS) goto _fail;
+    for (uint32_t i = 0; i < WINDOW_ACQUIRE_SLOTS; i++) {
+        if (vkCreateSemaphore(hardware->device, &(VkSemaphoreCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+        }, NULL, &window->acquire_semaphores[i]) != VK_SUCCESS) goto _fail;
+    }
 
-    // Swapchain
-    if (!create_swapchain(window)) goto _fail;
-
+    if (window_rebuild(window) < 0) goto _fail;
     return window;
+
 _fail: fnd_gfx_free_window(window); return NULL;
 }
 
 void fnd_gfx_free_window(fnd_gfx_window* window) {
     if (!window) return;
-    
-    // Enqueue current swapchain for erase
-    retire_swapchain(window);
+    fnd_gfx_hardware* hardware = window->hardware;
 
-    // Wait for the entire device to be idle, guaranteeing presentation engines are done
-    fnd_gfx_hardware_wait_idle(window->owning_hardware);
-    safe_free_retired_swapchains(window, 1);
-    free(window->retired);
-
-    vkDestroySurfaceKHR(window->owning_hardware->owning_library->instance, window->surface, NULL);
-    vkDestroySemaphore(window->owning_hardware->logical_device, window->present_timeline, NULL);
-    vkDestroyCommandPool(window->owning_hardware->logical_device, window->transitions_pool, NULL);
-    glfwDestroyWindow(window->window);
+    fnd_gfx_hardware_wait_idle(hardware);
+    window_release_images(window);
+    vkDestroySwapchainKHR(hardware->device, window->swapchain, NULL);
+    for (uint32_t i = 0; i < WINDOW_ACQUIRE_SLOTS; i++) vkDestroySemaphore(hardware->device, window->acquire_semaphores[i], NULL);
+    vkDestroySemaphore(hardware->device, window->acquire_timeline, NULL);
+    vkDestroySurfaceKHR(hardware->library->instance, window->surface, NULL);
+    if (window->window) glfwDestroyWindow(window->window);
     free(window);
 }
 
-// Window Attachments
+int fnd_gfx_window_acquire(fnd_gfx_window* window, fnd_gfx_timeline* signal_timeline, uint64_t signal_value, uint32_t* out_index) {
+    assert(signal_timeline && out_index);
+    fnd_gfx_hardware* hardware = window->hardware;
 
-fnd_gfx_texture* fnd_gfx_window_get_attachment_color(fnd_gfx_window* window, uint32_t target_index) {
-    return &window->swapchain.attachments_array[target_index];
-}
-
-fnd_gfx_texture_format fnd_gfx_window_get_attachment_format(fnd_gfx_window* window) {
-    return window->swapchain.color_format;
-}
-
-// Window Present
-
-int fnd_gfx_window_acquire(fnd_gfx_window* window, fnd_gfx_timeline* can_render_timeline, uint64_t can_render_signal, uint32_t* out_index) {
-    // Implicitly update input
-    window->scroll_input = 0.0f;
+    window->scroll = 0.0f;
     glfwPollEvents();
-    
-    VkResult result = vkAcquireNextImageKHR(
-        window->owning_hardware->logical_device, 
-        window->swapchain.swapchain, 
-        2 * (uint64_t)1e9, // seconds
-        window->swapchain.acquire_semaphores[window->swapchain.semaphores_iter],
-        VK_NULL_HANDLE,
-        out_index
-    );
 
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-        create_swapchain(window);
-        return fnd_gfx_window_acquire(window, can_render_timeline, can_render_signal, out_index);
-    } 
-    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-        return 0; // Failed to acquire swap chain image
+    if (window->needs_rebuild) {
+        // Minimized, nothing to present; skip the rebuild and its idle wait until restored
+        int fw, fh; glfwGetFramebufferSize(window->window, &fw, &fh);
+        if (fw <= 0 || fh <= 0) { window->width = window->height = 0; return 0; }
+        if (window_rebuild(window) != 1) return 0;
     }
 
-    // Once acquire semaphore is signaled, release timeline signal
-    if (vkQueueSubmit(window->owning_hardware->presentation_queue, 1, &(VkSubmitInfo){
-        .sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .waitSemaphoreCount     = 1,
-        .pWaitSemaphores        = &window->swapchain.acquire_semaphores[window->swapchain.semaphores_iter],
-        .signalSemaphoreCount   = can_render_timeline ? 1 : 0,
-        .pSignalSemaphores      = &can_render_timeline->timeline_semaphore,
-        .pWaitDstStageMask      = (VkPipelineStageFlags[]){VK_PIPELINE_STAGE_ALL_COMMANDS_BIT},
-        .pNext                  = &(VkTimelineSemaphoreSubmitInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            .signalSemaphoreValueCount  = can_render_timeline ? 1 : 0,
-            .pSignalSemaphoreValues     = &can_render_signal
+    // Slot semaphore is free once the submit that waited it executed
+    uint32_t slot = (uint32_t)(window->acquire_count % WINDOW_ACQUIRE_SLOTS);
+    if (vkWaitSemaphores(hardware->device, &(VkSemaphoreWaitInfo){
+        .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores    = &window->acquire_timeline,
+        .pValues        = &window->acquire_values[slot],
+    }, UINT64_MAX) != VK_SUCCESS) return 0;
+
+    uint32_t index;
+    VkResult result = vkAcquireNextImageKHR(hardware->device, window->swapchain, UINT64_MAX, window->acquire_semaphores[slot], VK_NULL_HANDLE, &index);
+    if      (result == VK_SUBOPTIMAL_KHR)        window->needs_rebuild = 1;     // image acquired, rebuild next frame
+    else if (result == VK_ERROR_OUT_OF_DATE_KHR) { window->needs_rebuild = 1; return 0; }
+    else if (result != VK_SUCCESS)               return 0;
+
+    // Translate binary acquire semaphore into timelines
+    uint64_t acquire_value = window->acquire_count + 1;
+    VkSemaphoreSubmitInfo signals[2] = {
+        {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal_timeline->semaphore, .value = signal_value,  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+        {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = window->acquire_timeline,   .value = acquire_value, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+    };
+
+    if (!queue_submit(hardware->present_queue, &(VkSubmitInfo2){
+        .sType                      = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount     = 1,
+        .pWaitSemaphoreInfos        = &(VkSemaphoreSubmitInfo){
+            .sType      = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore  = window->acquire_semaphores[slot],
+            .stageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         },
-    }, VK_NULL_HANDLE) != VK_SUCCESS) return 0;
+        .signalSemaphoreInfoCount   = 2,
+        .pSignalSemaphoreInfos      = signals,
+    })) return 0;
+
+    window->acquire_count         = acquire_value;
+    window->acquire_values[slot]  = acquire_value;
+    *out_index = index;
     return 1;
 }
 
-void fnd_gfx_window_present(
-    fnd_gfx_window*     window, 
-    uint32_t            target_index, 
-    uint32_t            wait_timeline_count,    
-    fnd_gfx_timeline**  wait_timelines, 
-    uint64_t*           wait_signals, 
-    fnd_gfx_timeline*   wait_finished_timeline, 
-    uint64_t            wait_finished_signal
-) {
-    window->present_timepoint++;
+int fnd_gfx_window_present(fnd_gfx_window* window, const fnd_gfx_present_info* info) {
+    if (!window->swapchain || info->image_index >= window->image_count || info->wait_count > FND_GFX_MAX_SUBMIT_ITEMS) return 0;
+    hardware_queue* queue = window->hardware->present_queue;
 
-    // Build wait semaphore / value arrays from the timeline list
-    VkSemaphore*            wait_semaphores = malloc(sizeof(VkSemaphore) * wait_timeline_count);
-    VkPipelineStageFlags*   wait_stages     = malloc(sizeof(VkPipelineStageFlags) * wait_timeline_count);
-    uint64_t*               wait_values     = malloc(sizeof(uint64_t) * wait_timeline_count);
+    VkSemaphoreSubmitInfo waits[FND_GFX_MAX_SUBMIT_ITEMS];
+    timeline_submit_infos(waits, info->wait_count, info->wait_timelines, info->wait_values);
 
-    for (uint32_t i = 0; i < wait_timeline_count; ++i) {
-        wait_semaphores[i] = wait_timelines[i]->timeline_semaphore;
-        wait_stages[i]     = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        wait_values[i]     = wait_signals[i];
+    // Timelines cannot be waited by presentation, translate into binary semaphore
+    fnd_thr_mutex_lock(queue->mutex);
+    VkResult result = vkQueueSubmit2(queue->queue, 1, &(VkSubmitInfo2){
+        .sType                      = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount     = info->wait_count,
+        .pWaitSemaphoreInfos        = waits,
+        .signalSemaphoreInfoCount   = 1,
+        .pSignalSemaphoreInfos      = &(VkSemaphoreSubmitInfo){
+            .sType      = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore  = window->present_semaphores[info->image_index],
+            .stageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        },
+    }, VK_NULL_HANDLE);
+
+    if (result == VK_SUCCESS) result = vkQueuePresentKHR(queue->queue, &(VkPresentInfoKHR){
+        .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores    = &window->present_semaphores[info->image_index],
+        .swapchainCount     = 1,
+        .pSwapchains        = &window->swapchain,
+        .pImageIndices      = &info->image_index,
+    });
+    fnd_thr_mutex_unlock(queue->mutex);
+
+    if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
+        window->needs_rebuild = 1;
+        return 1;
     }
-
-    // Check wait finished
-    int included_wait_finished = wait_finished_timeline ? 1 : 0;
-
-    // Once timeline(s) signaled, signal present semaphore
-    VkSubmitInfo submit_info = {
-        .sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount     = 1,
-        .pCommandBuffers        = &window->swapchain.transition[target_index],
-        .waitSemaphoreCount     = wait_timeline_count,
-        .pWaitSemaphores        = wait_semaphores,
-        .signalSemaphoreCount   = 2 + included_wait_finished,
-        .pSignalSemaphores      = (VkSemaphore[]){
-            window->swapchain.present_semaphores[target_index],
-            window->present_timeline,
-            included_wait_finished ? wait_finished_timeline->timeline_semaphore : VK_NULL_HANDLE
-        },
-        .pWaitDstStageMask      = wait_stages,
-        .pNext                  = &(VkTimelineSemaphoreSubmitInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            .waitSemaphoreValueCount    = wait_timeline_count,
-            .pWaitSemaphoreValues       = wait_values,
-            .signalSemaphoreValueCount  = 2 + included_wait_finished,
-            .pSignalSemaphoreValues     = (uint64_t[]){
-                0, window->present_timepoint, wait_finished_signal
-            }
-        },
-    };
-    vkQueueSubmit(window->owning_hardware->presentation_queue, 1, &submit_info, VK_NULL_HANDLE);
-    free(wait_semaphores); free(wait_stages); free(wait_values);
-
-    // Once present semaphore signaled present
-    vkQueuePresentKHR(
-        window->owning_hardware->presentation_queue,
-        &(VkPresentInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            .swapchainCount     = 1,
-            .pSwapchains        = &window->swapchain.swapchain,
-            .pImageIndices      = &target_index,
-            .pResults           = 0,
-            .waitSemaphoreCount = 1,
-            .pWaitSemaphores    = &window->swapchain.present_semaphores[target_index]
-        }
-    );
-
-    window->swapchain.semaphores_iter = (window->swapchain.semaphores_iter + 1) % window->swapchain.semaphores_count;
-
-    // Try to remove old swapchains safely
-    safe_free_retired_swapchains(window, 0);
+    return result == VK_SUCCESS;
 }
-
-// Window Input
 
 int fnd_gfx_window_query_shall_close(fnd_gfx_window* window) {
     return glfwWindowShouldClose(window->window);
 }
 
-void fnd_gfx_window_query_is_focused(fnd_gfx_window* window, int* is) {
-    if (is) *is = glfwGetWindowAttrib(window->window, GLFW_FOCUSED);
+int fnd_gfx_window_query_is_focused(fnd_gfx_window* window) {
+    return glfwGetWindowAttrib(window->window, GLFW_FOCUSED);
 }
 
 void fnd_gfx_window_query_cursor_pos(fnd_gfx_window* window, int* xpos, int* ypos) {
@@ -3216,311 +2877,23 @@ void fnd_gfx_window_query_cursor_pos(fnd_gfx_window* window, int* xpos, int* ypo
 }
 
 void fnd_gfx_window_query_input(fnd_gfx_window* window, int* left_pressed, int* right_pressed, float* scroll) {
-    GLFWwindow* w = (GLFWwindow*)window->window;
-    if (left_pressed)   *left_pressed  = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    if (right_pressed)  *right_pressed = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-    if (scroll)         *scroll        = window->scroll_input;
+    if (left_pressed)  *left_pressed  = glfwGetMouseButton(window->window, GLFW_MOUSE_BUTTON_LEFT)  == GLFW_PRESS;
+    if (right_pressed) *right_pressed = glfwGetMouseButton(window->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    if (scroll)        *scroll        = window->scroll;
 }
-
-// Window Queries
 
 void fnd_gfx_window_query_size(fnd_gfx_window* window, uint32_t* width, uint32_t* height) {
-    if (width)  *width  = window->swapchain.width;
-    if (height) *height = window->swapchain.height;
+    if (width)  *width  = window->width;
+    if (height) *height = window->height;
 }
 
-// Swapchain
-
-static fnd_gfx_texture_format vk_to_fnd_gfx_texture_format(VkFormat format) {
-    switch (format) {
-    case VK_FORMAT_R8_UNORM:            return fnd_gfx_texture_format_r8_unorm;
-    case VK_FORMAT_R8G8_UNORM:          return fnd_gfx_texture_format_rg8_unorm;
-    case VK_FORMAT_R8G8B8A8_UNORM:      return fnd_gfx_texture_format_rgba8_unorm;
-    case VK_FORMAT_R8G8B8A8_SRGB:       return fnd_gfx_texture_format_rgba8_srgb;
-    case VK_FORMAT_B8G8R8A8_UNORM:      return fnd_gfx_texture_format_bgra8_unorm;
-    case VK_FORMAT_B8G8R8A8_SRGB:       return fnd_gfx_texture_format_bgra8_srgb;
-    case VK_FORMAT_R16_SFLOAT:          return fnd_gfx_texture_format_r16_float;
-    case VK_FORMAT_R16G16_SFLOAT:       return fnd_gfx_texture_format_rg16_float;
-    case VK_FORMAT_R16G16B16A16_SFLOAT: return fnd_gfx_texture_format_rgba16_float;
-    case VK_FORMAT_R32_SFLOAT:          return fnd_gfx_texture_format_r32_float;
-    case VK_FORMAT_R32G32_SFLOAT:       return fnd_gfx_texture_format_rg32_float;
-    case VK_FORMAT_R32G32B32A32_SFLOAT: return fnd_gfx_texture_format_rgba32_float;
-    case VK_FORMAT_D16_UNORM:           return fnd_gfx_texture_format_depth16_unorm;
-    case VK_FORMAT_D24_UNORM_S8_UINT:   return fnd_gfx_texture_format_depth24_unorm_stencil8;
-    case VK_FORMAT_D32_SFLOAT:          return fnd_gfx_texture_format_depth32_float;
-    } return fnd_gfx_texture_format_undefined;
+fnd_gfx_texture* fnd_gfx_window_query_image(fnd_gfx_window* window, uint32_t image_index) {
+    assert(image_index < window->image_count);
+    return &window->images[image_index];
 }
 
-int create_swapchain(fnd_gfx_window* window) {
-    VkImage* images = NULL;
-    VkImageView* views = NULL;
-
-    int framebuffer_width, framebuffer_height;
-    glfwGetFramebufferSize(window->window, &framebuffer_width, &framebuffer_height);
-
-    window_swapchain_settings swapchain_settings = pick_window_swapchain_settings(
-        window->owning_hardware->physical_device,
-        window->surface,
-        framebuffer_width,
-        framebuffer_height,
-        window->attachments
-    );
-
-    swapchain_pack new_pack = {
-        .width  = (uint32_t)framebuffer_width,
-        .height = (uint32_t)framebuffer_height,
-    };
-
-    // Swapchain target queues
-    uint32_t queue_families_indices[] = {
-        window->owning_hardware->work_group_queue_family[fnd_gfx_command_domain_graphics], 
-        window->owning_hardware->presentation_queue_family
-    };
-
-    uint32_t      queue_families_indices_count;
-    VkSharingMode image_sharing_mode;
-    if (queue_families_indices[0] != queue_families_indices[1]) {
-        image_sharing_mode           = VK_SHARING_MODE_CONCURRENT;
-        queue_families_indices_count = 2;
-    }
-    else {
-        image_sharing_mode           = VK_SHARING_MODE_EXCLUSIVE;
-        queue_families_indices_count = 0;
-    }
-    
-    VkResult swapchain_create_result = vkCreateSwapchainKHR(window->owning_hardware->logical_device, &(VkSwapchainCreateInfoKHR){
-        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .surface                = window->surface,
-        .minImageCount          = swapchain_settings.image_count,
-        .imageFormat            = swapchain_settings.format.format,
-        .imageColorSpace        = swapchain_settings.format.colorSpace,
-        .imageExtent            = swapchain_settings.extend,
-        .imageArrayLayers       = 1,
-        .imageUsage             = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        .presentMode            = swapchain_settings.presentation,
-        .clipped                = VK_TRUE,
-        .compositeAlpha         = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .oldSwapchain           = window->swapchain.swapchain,
-        .preTransform           = swapchain_settings.pretransform,
-        .imageSharingMode       = image_sharing_mode,
-        .queueFamilyIndexCount  = queue_families_indices_count,
-        .pQueueFamilyIndices    = queue_families_indices
-    }, NULL, &new_pack.swapchain);
-
-    // Retire current swapchain
-    retire_swapchain(window);
-    window->swapchain.swapchain = VK_NULL_HANDLE;
-
-    if (swapchain_create_result != VK_SUCCESS) goto _fail;
-
-    // Swapchain images count
-    vkGetSwapchainImagesKHR(window->owning_hardware->logical_device, new_pack.swapchain, &new_pack.attachments_count, NULL);
-
-    // Swapchain images
-    images = malloc(new_pack.attachments_count * sizeof(VkImage)); if (!images) goto _fail;
-    vkGetSwapchainImagesKHR(window->owning_hardware->logical_device, new_pack.swapchain, &new_pack.attachments_count, images);
-   
-    // Swapchain views
-    VkImageViewCreateInfo image_view_create_info = {
-        .sType                              = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType                           = VK_IMAGE_VIEW_TYPE_2D,
-        .format                             = swapchain_settings.format.format,
-        .components.r                       = VK_COMPONENT_SWIZZLE_IDENTITY,
-        .components.g                       = VK_COMPONENT_SWIZZLE_IDENTITY,
-        .components.b                       = VK_COMPONENT_SWIZZLE_IDENTITY,
-        .components.a                       = VK_COMPONENT_SWIZZLE_IDENTITY,
-        .subresourceRange.aspectMask        = VK_IMAGE_ASPECT_COLOR_BIT,
-        .subresourceRange.baseMipLevel      = 0,
-        .subresourceRange.levelCount        = 1,
-        .subresourceRange.baseArrayLayer    = 0,
-        .subresourceRange.layerCount        = 1
-    };
-
-    views = malloc(new_pack.attachments_count * sizeof(VkImageView)); if (!views) goto _fail;
-    for (uint32_t view = 0; view < new_pack.attachments_count; view++) {
-        image_view_create_info.image = images[view];
-        if (vkCreateImageView(
-            window->owning_hardware->logical_device, &image_view_create_info, 0, &views[view]) != VK_SUCCESS
-        ) goto _fail;
-    }
-
-    // Swapchain attachments
-    new_pack.attachments_array = calloc(new_pack.attachments_count, sizeof(fnd_gfx_texture)); if (!new_pack.attachments_array) goto _fail;
-    for (uint32_t attachment = 0; attachment < new_pack.attachments_count; attachment++) {
-        new_pack.attachments_array[attachment] = (fnd_gfx_texture){
-            .owning_hardware = window->owning_hardware,
-            .dimensions      = (fnd_gfx_texture_dimensions){
-                .width  = new_pack.width,
-                .height = new_pack.height,
-                .depth  = 1
-            },
-            .image      = images[attachment],
-            .view       = views[attachment],
-            .allocation = {} // must not be freed
-        };
-    }
-
-    // Attachment format
-    new_pack.color_format = vk_to_fnd_gfx_texture_format(swapchain_settings.format.format);
-
-    // Record format transitions
-    new_pack.transition = calloc(new_pack.attachments_count, sizeof(VkCommandBuffer)); if (!new_pack.transition) goto _fail;
-    if (vkAllocateCommandBuffers(window->owning_hardware->logical_device, &(VkCommandBufferAllocateInfo){
-        .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool        = window->transitions_pool,
-        .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = new_pack.attachments_count
-    }, new_pack.transition) != VK_SUCCESS) goto _fail;
-    for (uint32_t attachment = 0; attachment < new_pack.attachments_count; attachment++) {
-        VkCommandBuffer command_buffer = new_pack.transition[attachment];
-        
-        if (vkBeginCommandBuffer(command_buffer, &(VkCommandBufferBeginInfo){
-            .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags              = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
-            .pInheritanceInfo   = 0
-        }) != VK_SUCCESS) goto _fail;
-
-        VkImageMemoryBarrier barrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = 0,
-            .dstAccessMask = 0,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = new_pack.attachments_array[attachment].image,
-            .subresourceRange = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        };
-
-        vkCmdPipelineBarrier(
-            command_buffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            0, 0, NULL, 0, NULL,
-            1, &barrier
-        );
-
-        if (vkEndCommandBuffer(command_buffer) != VK_SUCCESS) goto _fail;
-    }
-
-    // Generate generational semaphores directly for this swapchain
-    new_pack.semaphores_count = new_pack.attachments_count;
-    new_pack.semaphores_iter  = 0;
-    new_pack.acquire_semaphores = malloc(new_pack.semaphores_count * sizeof(VkSemaphore));
-    new_pack.present_semaphores = malloc(new_pack.semaphores_count * sizeof(VkSemaphore));
-    
-    for (uint32_t i = 0; i < new_pack.semaphores_count; i++) {
-        vkCreateSemaphore(window->owning_hardware->logical_device, &(VkSemaphoreCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
-        }, NULL, &new_pack.acquire_semaphores[i]);
-        vkCreateSemaphore(window->owning_hardware->logical_device, &(VkSemaphoreCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
-        }, NULL, &new_pack.present_semaphores[i]);
-    }
-
-    // Save swapchain
-    window->swapchain = new_pack;
-
-    free(images); free(views);
-    return 1;
-
-_fail: 
-    if (new_pack.transition) {
-        vkFreeCommandBuffers(window->owning_hardware->logical_device, window->transitions_pool, new_pack.attachments_count, new_pack.transition);
-    } free(new_pack.transition);
-    
-    if (new_pack.attachments_array) {
-        for (uint32_t view = 0; view < new_pack.attachments_count; view++) {
-            if (new_pack.attachments_array[view].view) {
-                vkDestroyImageView(window->owning_hardware->logical_device, new_pack.attachments_array[view].view, NULL);
-            }
-        }
-    } free(new_pack.attachments_array);
-    
-    if (new_pack.acquire_semaphores) {
-        for (uint32_t i = 0; i < new_pack.semaphores_count; i++) {
-            if (new_pack.acquire_semaphores[i]) vkDestroySemaphore(window->owning_hardware->logical_device, new_pack.acquire_semaphores[i], NULL);
-            if (new_pack.present_semaphores[i]) vkDestroySemaphore(window->owning_hardware->logical_device, new_pack.present_semaphores[i], NULL);
-        }
-    }
-    free(new_pack.acquire_semaphores);
-    free(new_pack.present_semaphores);
-
-    if (images) free(images); 
-    if (views) free(views); 
-    if (new_pack.swapchain) vkDestroySwapchainKHR(window->owning_hardware->logical_device, new_pack.swapchain, NULL);
-    
-    return 0;
-}
-
-void retire_swapchain(fnd_gfx_window* window) {
-_begin: 
-    if (window->swapchain.swapchain == VK_NULL_HANDLE) return; // nothing to retire
-    
-    if (window->retired_count == window->retired_capacity) {
-        uint32_t           new_capacity = window->retired_capacity ? window->retired_capacity * 2 : 4;
-        retired_swapchain* new_retired  = malloc(new_capacity * sizeof(retired_swapchain));
-
-        // Busy-wait free spot
-        if (!new_retired) {
-            fnd_gfx_hardware_wait_idle(window->owning_hardware);
-            safe_free_retired_swapchains(window, 1);
-            goto _begin;
-        }
-
-        // Move to new block
-        for (uint32_t itr = 0; itr < window->retired_count; itr++) {
-            uint32_t org = (window->retired_first + itr) % window->retired_capacity;
-            new_retired[itr] = window->retired[org];
-        }
-        
-        free(window->retired);
-        window->retired          = new_retired;
-        window->retired_capacity = new_capacity;
-        window->retired_first    = 0;
-    }
-
-    uint32_t free_spot = (window->retired_first + window->retired_count) % window->retired_capacity;
-    window->retired[free_spot] = (retired_swapchain){
-        .target_timeline = window->present_timepoint + window->swapchain.attachments_count + 1,
-        .retired_pack    = window->swapchain
-    };
-    window->retired_count++;
-}
-
-void free_retired_swapchain(fnd_gfx_window* window, swapchain_pack pack) {
-    for (uint32_t attachment = 0; attachment < pack.attachments_count; attachment++) {
-        vkDestroyImageView(window->owning_hardware->logical_device, pack.attachments_array[attachment].view, NULL);
-        vkFreeCommandBuffers(window->owning_hardware->logical_device, window->transitions_pool, 1, &pack.transition[attachment]);
-    } free(pack.attachments_array); free(pack.transition);
-    
-    for (uint32_t i = 0; i < pack.semaphores_count; i++) {
-        vkDestroySemaphore(window->owning_hardware->logical_device, pack.acquire_semaphores[i], NULL);
-        vkDestroySemaphore(window->owning_hardware->logical_device, pack.present_semaphores[i], NULL);
-    } free(pack.acquire_semaphores); free(pack.present_semaphores);
-
-    vkDestroySwapchainKHR(window->owning_hardware->logical_device, pack.swapchain, NULL);
-}
-
-void safe_free_retired_swapchains(fnd_gfx_window* window, int force) {
-    uint32_t itr = window->retired_first;
-    uint64_t val; if (window->owning_hardware->vkGetSemaphoreCounterValueKHR(
-        window->owning_hardware->logical_device, window->present_timeline, &val
-    ) != VK_SUCCESS) val = 0;
-
-    while (window->retired_count) {
-        if (!force && window->retired[itr].target_timeline > val) break; // This and following swapchain still are to be presented
-        free_retired_swapchain(window, window->retired[itr].retired_pack);
-        itr = (itr + 1) % window->retired_capacity;
-        window->retired_first = itr;
-        window->retired_count--;
-    }
+fnd_gfx_texture_format fnd_gfx_window_query_format(fnd_gfx_window* window) {
+    return fnd_format_from_vk(window->surface_format.format);
 }
 
 #else
