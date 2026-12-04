@@ -23,6 +23,3 @@
 !tests
 !tests/**
 tests/*_test
-
-examples/build
-examples/build**

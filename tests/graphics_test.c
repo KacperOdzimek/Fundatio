@@ -305,10 +305,10 @@ static void rec_frame(fnd_gfx_commands* c, void* p) {
     CHECK_OK(fnd_gfx_cmd_use_texture(c, f->image, fnd_gfx_use_color_attachment, fnd_gfx_use_present));
 }
 
-static void test_window(fnd_gfx_hardware* hw) {
+static void test_window(fnd_gfx_hardware* hw, int disable_vsync) {
     fnd_gfx_window* w;
     CHECK_IS(fnd_gfx_create_window(&w, hw, &(fnd_gfx_window_create_info){.title = "t", .width = 0, .height = 10}), fnd_gfx_status_err_invalid_argument);
-    CHECK_OK(fnd_gfx_create_window(&w, hw, &(fnd_gfx_window_create_info){.title = "fundatio test", .width = 320, .height = 240, .image_count = 3}));
+    CHECK_OK(fnd_gfx_create_window(&w, hw, &(fnd_gfx_window_create_info){.title = "fundatio test", .width = 320, .height = 240, .image_count = 3, .disable_vsync = disable_vsync}));
     fnd_gfx_timeline* acquire; CHECK_OK(fnd_gfx_create_timeline(&acquire, hw, &(fnd_gfx_timeline_create_info){0}));
     uint64_t acquired = 0;
     int presented = 0;
@@ -334,7 +334,7 @@ static void test_window(fnd_gfx_hardware* hw) {
     fnd_gfx_texture* image; CHECK_IS(fnd_gfx_window_query_image(w, 99, &image), fnd_gfx_status_err_invalid_argument);
     fnd_gfx_free_timeline(acquire);
     fnd_gfx_free_window(w);
-    printf("window ok (%d frames)\n", presented);
+    printf("window ok (%d frames, %s)\n", presented, disable_vsync ? "no vsync" : "vsync");
 }
 
 static void test_hardware(fnd_gfx_library* lib, uint32_t index, int windowed) {
@@ -512,7 +512,7 @@ static void test_hardware(fnd_gfx_library* lib, uint32_t index, int windowed) {
     }
     printf("allocations ok\n");
 
-    if (windowed) test_window(hw);
+    if (windowed) { test_window(hw, 0); test_window(hw, 1); }
 
     fnd_gfx_free_pipeline(pipe); fnd_gfx_free_pipeline(cp);
     fnd_gfx_free_shader(vs); fnd_gfx_free_shader(fs); fnd_gfx_free_shader(ds); fnd_gfx_free_shader(cs);

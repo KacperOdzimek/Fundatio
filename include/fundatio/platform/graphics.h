@@ -537,6 +537,7 @@ typedef struct fnd_gfx_window_create_info {
     uint32_t    width;          // desired window width, 1 to INT32_MAX
     uint32_t    height;         // desired window height, 1 to INT32_MAX
     uint32_t    image_count;    // desired swapchain images
+    int         disable_vsync;  // 0: presents at the display refresh rate; 1: uncapped mailbox, tear-free, vsync where unavailable
 } fnd_gfx_window_create_info;
 
 typedef struct fnd_gfx_window fnd_gfx_window;
@@ -3158,7 +3159,7 @@ _fail:
     return status;
 }
 
-static int window_pick_surface(fnd_gfx_window* window) {
+static int window_pick_surface(fnd_gfx_window* window, int disable_vsync) {
     VkPhysicalDevice device = window->hardware->physical_device;
 
     // Format: sRGB color space only (others are HDR / wide gamut), prefer bgra8 srgb, else first expressible format
@@ -3176,12 +3177,13 @@ static int window_pick_surface(fnd_gfx_window* window) {
     }
     if (!found) return 0;
 
-    // Presentation: prefer mailbox, fifo is guaranteed
+    // Presentation: fifo is vsync and always supported; without vsync prefer mailbox, which never tears
+    window->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (!disable_vsync) return 1;
+
     VkPresentModeKHR modes[WINDOW_MAX_PRESENT_MODES]; uint32_t modes_count = WINDOW_MAX_PRESENT_MODES;
     result = vkGetPhysicalDeviceSurfacePresentModesKHR(device, window->surface, &modes_count, modes);
     if (result != VK_SUCCESS && result != VK_INCOMPLETE) return 0;
-
-    window->present_mode = VK_PRESENT_MODE_FIFO_KHR;
     for (uint32_t i = 0; i < modes_count; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) window->present_mode = modes[i];
     return 1;
 }
@@ -3219,7 +3221,7 @@ fnd_gfx_status fnd_gfx_create_window(fnd_gfx_window** out, fnd_gfx_hardware* har
     VkBool32 supported = VK_FALSE;
     if ((status = status_from_vk(vkGetPhysicalDeviceSurfaceSupportKHR(hardware->physical_device, hardware->present_family, window->surface, &supported)))) goto _fail;
     status = fnd_gfx_status_err_unsupported;
-    if (!supported || !window_pick_surface(window)) goto _fail;
+    if (!supported || !window_pick_surface(window, info->disable_vsync)) goto _fail;
 
     // Acquire synchronization
     if ((status = status_from_vk(create_semaphore(hardware->device, 1, 0, &window->acquire_timeline)))) goto _fail;
