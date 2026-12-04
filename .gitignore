@@ -20,5 +20,8 @@
 !documentation
 !documentation/**
 
+!tests
+!tests/**
+
 examples/build
 examples/build**
