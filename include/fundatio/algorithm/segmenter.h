@@ -1,7 +1,7 @@
 /*
 ----------------------------------------------------------------
-Contents
-This file provides segmenter object, allowing segmentation of multiple uploads, into batches, restricted by bandwidth
+Contents:
+This file provides segmenter object, splitting multiple uploads into batches restricted by bandwidth.
 
 ----------------------------------------------------------------
 Code info:
@@ -9,14 +9,15 @@ Code info:
 - FUNDATIO_SEGMENTER_IMPL macro to build
 
 ----------------------------------------------------------------
-Usage
+Usage:
 - Create segmenter object
 - Request uploads with fnd_seg_segmenter_upload
-- Get segmented upload jobs with fnd_seg_segmenter_continue
+- Get batches of upload pieces with fnd_seg_segmenter_continue
 - Loop till fnd_seg_segmenter_query_empty
 
 ----------------------------------------------------------------
-Notes
+Notes:
+- Uploads are handed out in request order; only the last piece of a batch may be split
 - Split pieces (except last) are multiples of split_granularity
 - Upload source must stay valid till its last piece is consumed
 - Returned pieces are valid till next continue, free or parent reuse
@@ -28,29 +29,36 @@ Notes
 
 #include <stdint.h>
 
+// ===========================
 // Upload Request
 
 typedef struct fnd_seg_upload_request {
     uint64_t    target;     // User defined upload destination, passed through untouched
     uint64_t    offset;     // Byte offset in target
-    const void* source;     // Upload data, see Lifetimes
+    const void* source;     // Upload data, must not be NULL; see Notes for lifetime
     uint64_t    bytes;      // Upload size
 } fnd_seg_upload_request;
 
+// ===========================
 // Segmenter
 
 typedef struct fnd_seg_segmenter fnd_seg_segmenter;
 typedef struct fnd_seg_segmenter_create_info {
     uint64_t            bandwidth;          // Upload bandwidth - max bytes per batch, must be >= split_granularity
-    fnd_seg_segmenter*  parent;             // Reuse resources
+    fnd_seg_segmenter*  parent;             // null-able; segmenter to reuse, see Notes
     uint64_t            split_granularity;  // Split pieces are multiples of this, 0 or 1 - split anywhere
 } fnd_seg_segmenter_create_info;
 
+// Creates segmenter, or reuses info->parent. NULL at failure
 fnd_seg_segmenter* fnd_seg_create_segmenter(const fnd_seg_segmenter_create_info* info);
+// Frees segmenter, null-able
 void fnd_seg_free_segmenter(fnd_seg_segmenter*);
 
-int  fnd_seg_segmenter_upload(fnd_seg_segmenter*, fnd_seg_upload_request upload); // non-zero at success
+// Queues upload; zero-byte uploads are ignored. Non-zero at success, segmenter untouched at failure
+int  fnd_seg_segmenter_upload(fnd_seg_segmenter*, fnd_seg_upload_request upload);
+// Hands out next batch; at least one piece unless empty. Out-params are 0 / NULL at failure
 void fnd_seg_segmenter_continue(fnd_seg_segmenter*, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload);
+// Non-zero when no upload is pending
 int  fnd_seg_segmenter_query_empty(fnd_seg_segmenter*);
 
 #endif
@@ -58,7 +66,13 @@ int  fnd_seg_segmenter_query_empty(fnd_seg_segmenter*);
 #ifdef FUNDATIO_SEGMENTER_IMPL
 #include <stdlib.h>
 
+// ===========================
+// Constants
+
 #define INITIAL_CAPACITY 16
+
+// ===========================
+// Objects
 
 struct fnd_seg_segmenter {
     uint64_t                bandwidth;              // Upload bandwidth
@@ -67,9 +81,12 @@ struct fnd_seg_segmenter {
     uint64_t                uploads_capacity;       // Buffer capacity
     uint64_t                uploads_first;          // First element index in buffer
     uint64_t                uploads_count;          // Uploads count in buffer
-    fnd_seg_upload_request* out_buffer;             // Scratch array copied uploads are handed to the caller through, never empty
+    fnd_seg_upload_request* out_buffer;             // Scratch array handing pieces to the caller, never empty
     uint64_t                out_buffer_capacity;    // Capacity of out_buffer, always >= 1
 };
+
+// ===========================
+// Helpers
 
 // Allocation size of count requests, 0 if it does not fit size_t
 static size_t requests_bytes(uint64_t count) {
@@ -116,7 +133,11 @@ static int grow_out_buffer(fnd_seg_segmenter* segmenter) {
     return 1;
 }
 
+// ===========================
+// API
+
 fnd_seg_segmenter* fnd_seg_create_segmenter(const fnd_seg_segmenter_create_info* info) {
+    if (!info) return NULL;
     uint64_t granularity = info->split_granularity ? info->split_granularity : 1;
 
     // Bandwidth below one granule could never make progress on a split (also rejects bandwidth 0)
@@ -152,7 +173,13 @@ void fnd_seg_free_segmenter(fnd_seg_segmenter* segmenter) {
 }
 
 int fnd_seg_segmenter_upload(fnd_seg_segmenter* segmenter, fnd_seg_upload_request upload) {
+    if (!segmenter)        return 0;
     if (upload.bytes == 0) return 1;
+
+    // Validate once here, continue relies on it
+    if (!upload.source)                            return 0;
+    if (upload.bytes > UINT64_MAX - upload.offset) return 0;
+
     if (segmenter->uploads_count == segmenter->uploads_capacity && !grow_uploads(segmenter)) return 0;
 
     uint64_t pos = segmenter->uploads_first + segmenter->uploads_count;
@@ -163,15 +190,19 @@ int fnd_seg_segmenter_upload(fnd_seg_segmenter* segmenter, fnd_seg_upload_reques
 }
 
 void fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload) {
+    if (out_uploads_count) *out_uploads_count = 0;
+    if (out_first_upload)  *out_first_upload  = NULL;
+    if (!segmenter || !out_uploads_count || !out_first_upload) return;
+
     uint64_t bytes_budget = segmenter->bandwidth;
     uint64_t pos          = segmenter->uploads_first;
-    uint64_t consumed     = 0; // uploads fully handed out, to be removed from the ring buffer
-    uint64_t copy_count   = 0; // pieces copied into out_buffer for the caller (includes a trailing partial one)
+    uint64_t consumed     = 0; // Uploads fully handed out, to be removed from the ring buffer
+    uint64_t copy_count   = 0; // Pieces copied into out_buffer for the caller, including a trailing split one
 
     while (bytes_budget && consumed < segmenter->uploads_count) {
         fnd_seg_upload_request* upload = &segmenter->uploads[pos];
 
-        // Cannot grow further - give back what we have. Never happens for the first piece.
+        // Cannot grow further - give back what we have; never happens for the first piece
         if (copy_count == segmenter->out_buffer_capacity && !grow_out_buffer(segmenter)) break;
 
         // Rest of upload fits - hand it out whole
@@ -192,6 +223,7 @@ void fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uplo
         copy_count++;
 
         // Upload stays first in ring buffer, describing what is left
+        // Cannot overflow, source and offset + bytes validated at upload
         upload->source  = (const unsigned char*)upload->source + piece;
         upload->offset += piece;
         upload->bytes  -= piece;
@@ -206,7 +238,7 @@ void fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uplo
 }
 
 int fnd_seg_segmenter_query_empty(fnd_seg_segmenter* segmenter) {
-    return segmenter->uploads_count == 0;
+    return !segmenter || segmenter->uploads_count == 0;
 }
 
 #undef INITIAL_CAPACITY

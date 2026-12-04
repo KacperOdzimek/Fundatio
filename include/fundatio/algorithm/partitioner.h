@@ -1,7 +1,7 @@
 /*
 ----------------------------------------------------------------
-Contents
-This file provides partitioner object, allowing memory partitioning, with TLSF algorithm and linear search fallback.
+Contents:
+This file provides partitioner object, partitioning a memory region with TLSF algorithm and linear search fallback.
 
 ----------------------------------------------------------------
 Code info:
@@ -9,18 +9,19 @@ Code info:
 - FUNDATIO_PARTITIONER_IMPL macro to build
 
 ----------------------------------------------------------------
-Usage
+Usage:
 - Create partitioner object per partitioned memory.
-    Partitioner does not make any memory moves, so it can even manage unaccessible memory, like gpu vram.
+    Partitioner only tracks offsets and never touches the memory, so it can manage inaccessible memory, like gpu vram
 - Create partitions with fnd_par_partitioner_alloc_partition
 - Free partitions with fnd_par_partitioner_free_partition
-- Partitions are partitioner owned - erasing partitioner frees all partitions.
-- Partitioner can be reallocated without recreating partitions
-    by recreating, with old_partitioner field set in create info
+- Partitions are partitioner owned - freeing partitioner frees all partitions
+- Partitioner can be grown without recreating partitions,
+    by creating it again with old_partitioner field set in create info
 
 ----------------------------------------------------------------
-Notes
-- Partitioner managed memory must be maximally aligned for partitioner to work
+Notes:
+- Alignment is relative to offset 0; managed memory base must be aligned to the largest requested alignment
+- Alloc is O(1), falling back to linear search over free partitions only when alignment defeats binning; free is O(1)
 */
 
 #ifndef FUNDATIO_PARTITIONER_H
@@ -28,33 +29,37 @@ Notes
 
 #include <stddef.h>
 
-// Partitioner Object
+// ===========================
+// Partitioner
 
 typedef struct fnd_par_partitioner fnd_par_partitioner;
 typedef struct fnd_par_partition fnd_par_partition;
 
 typedef struct fnd_par_partitioner_create_info {
-    // Total size of the managed memory region.
+    // Total size of the managed memory region, must be >= 8
     size_t memory_bytes;
 
-    // Optional source partitioner to migrate.
-    // If not NULL, the new partitioner attempts to claim all partitions from
-    // old_partitioner. On success, old_partitioner is destroyed and all
-    // fnd_par_partition handles remain valid. On failure, old_partitioner is left
-    // unchanged and fnd_par_create_partitioner() returns NULL.
+    // null-able; partitioner to grow in place to memory_bytes.
+    // On success the same object is returned and all partition handles stay valid.
+    // On failure (shrinking, out of memory) NULL is returned and old_partitioner is left unchanged.
     fnd_par_partitioner* old_partitioner;
 } fnd_par_partitioner_create_info;
 
+// Creates partitioner, or grows info->old_partitioner. NULL at failure
 fnd_par_partitioner* fnd_par_create_partitioner(const fnd_par_partitioner_create_info* info);
-void fnd_par_free_partitioner(fnd_par_partitioner* partitioner);
+void fnd_par_free_partitioner(fnd_par_partitioner* partitioner);  // Frees partitioner and all its partitions, null-able
 
+// Allocates partition of required_size at offset multiple of required_align (0 means 1). NULL at failure, state untouched
 fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* partitioner, size_t required_size, size_t required_align);
-void fnd_par_partitioner_free_partition(fnd_par_partitioner*, fnd_par_partition*);
+void fnd_par_partitioner_free_partition(fnd_par_partitioner*, fnd_par_partition*);  // Frees partition, null-able; handle is invalid afterwards
 
+// ===========================
 // Partition Queries
 
+// Partition offset in managed memory, 0 for NULL
 size_t fnd_par_partition_query_offset(fnd_par_partition*);
-size_t fnd_par_partition_query_size  (fnd_par_partition*);
+// Partition size, >= requested size; 0 for NULL
+size_t fnd_par_partition_query_size(fnd_par_partition*);
 
 #endif
 
@@ -88,7 +93,7 @@ typedef char fnd_par_check_bin_constants[(MAJOR_BINS_COUNT_SKIPPED >= MINOR_BINS
 // ===========================
 // Typedefs
 
-// Invariant: Partitions have stable pointers, since are heap alloc
+// Invariant: Partitions have stable pointers, since they are heap allocated
 // Invariant: if prev_free != self, then partition is free
 // Invariant: Offset is aligned
 // Invariant: Physical chain is gap-free and sorted - first->phys_offset == 0,
@@ -164,7 +169,7 @@ static inline void bitmap_set(size_t* bitmap, size_t idx, int val) {
     *bitmap = (val ? (*bitmap | mask) : (*bitmap & (~mask)));
 }
 
-// Bytes needed to move offset up to multiple of align, align >= 1. Cannot overflow.
+// Bytes needed to move offset up to multiple of align, align >= 1; cannot overflow
 static inline size_t align_pad(size_t offset, size_t align) {
     size_t rem = ((align & (align - 1)) == 0) ? (offset & (align - 1)) : (offset % align);
     return rem ? align - rem : 0;
@@ -173,7 +178,7 @@ static inline size_t align_pad(size_t offset, size_t align) {
 // ===========================
 // Indexing
 
-// Free list locant
+// Free list location - major and minor bin
 typedef struct locant {
     size_t  major_bin_index;
     size_t  minor_bin_index;
@@ -189,7 +194,7 @@ static inline locant binmap_down(size_t size) {
     return loc;
 }
 
-// First bin whose every partition is >= size (rounds up), for find queries.
+// First bin whose every partition is >= size (rounds up), for find queries
 // major_bin_index == MAJOR_BINS_COUNT means there is no such bin.
 static inline locant binmap_up(size_t size) {
     if (size < MINIMAL_ALLOC) size = MINIMAL_ALLOC;
@@ -248,8 +253,7 @@ static inline void node_release(fnd_par_partitioner* partitioner, fnd_par_partit
 // ===========================
 // Partitioner Operations
 
-// Push partitions onto free list - cannot fail
-// Partitions must be physically linked!
+// Pushes partition onto free list - cannot fail; partition must be physically linked
 static inline void push_to_free_list(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
     locant loc = binmap_down(partition->phys_size);
 
@@ -332,8 +336,7 @@ static inline void merge_neighbour_free(fnd_par_partitioner* partitioner, fnd_pa
     }
 }
 
-// Tries to find suitable free partition
-// returns not NULL partition at success
+// Finds free partition holding size bytes at align, NULL if none
 static inline fnd_par_partition* find_free_partition_for_size(const fnd_par_partitioner* partitioner, size_t size, size_t align) {
     // 1. O(1) - smallest size class that can hold size, take its head if its offset happens to align.
     //    Always succeeds for align 1, gives the tightest fit.
@@ -363,14 +366,14 @@ _fallback_down_bin: {
             }
         }
     }
-    return NULL; // Truly, there is no way
+    return NULL; // No free partition fits
 }
 }
 
 // Given free partition (already removed from free list) and its required params, trims align padding
 // and extra space. Trimmed bytes >= MINIMAL_ALLOC become free partitions, smaller ones stay in
 // this partition's physical region, so they come back on free.
-// May only fail if new partitions fail to allocate - then partition is untouched and shall return to free list
+// Fails only if trimmed partition nodes fail to allocate - then partition is untouched and shall return to free list
 static inline int trim_partition(fnd_par_partitioner* partitioner, fnd_par_partition* partition, size_t size, size_t align) {
     size_t trim_begin   = align_pad(partition->phys_offset, align);
     size_t final_offset = partition->phys_offset + trim_begin;
@@ -513,7 +516,7 @@ fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* part
     if (required_size  < MINIMAL_ALLOC) required_size = MINIMAL_ALLOC;
     if (required_align == 0)            required_align = 1;
 
-    // Only offset 0 can be aligned - check only first
+    // Only offset 0 is aligned within memory - check only first partition
     if (required_align >= partitioner->memory_bytes) {
         part = partitioner->physical_first_partition;
         if (!is_partition_free(part) || part->phys_size < required_size) return NULL;
@@ -523,7 +526,7 @@ fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* part
         if (!part) return NULL; // No suitable free partition
     }
 
-    // As is no longer free
+    // Take out of free list before trimming
     remove_from_free_list(partitioner, part);
 
     // Trim partition
@@ -548,14 +551,15 @@ void fnd_par_partitioner_free_partition(fnd_par_partitioner* partitioner, fnd_pa
     push_to_free_list(partitioner, partition);
 }
 
+// ===========================
 // Partition Queries
 
 size_t fnd_par_partition_query_offset(fnd_par_partition* partition) {
-    return partition->offset;
+    return partition ? partition->offset : 0;
 }
 
 size_t fnd_par_partition_query_size  (fnd_par_partition* partition) {
-    return partition->size;
+    return partition ? partition->size : 0;
 }
 
 #endif
