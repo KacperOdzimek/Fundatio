@@ -22,12 +22,27 @@ Notes:
 - Upload source must stay valid till its last piece is consumed
 - Returned pieces are valid till next continue, free or parent reuse
 - Parent reuse drops pending uploads, failed create frees parent
+
+----------------------------------------------------------------
+Failure:
+- Fallible functions return fnd_seg_status, out-params are cleared first so failure leaves them NULL / 0
+- Failure leaves the segmenter unchanged
+- Object handles are trusted, parameters are checked
 */
 
 #ifndef FUNDATIO_SEGMENTER_H
 #define FUNDATIO_SEGMENTER_H
 
 #include <stdint.h>
+
+// ===========================
+// Status
+
+typedef enum fnd_seg_status {
+    fnd_seg_status_ok = 0,
+    fnd_seg_status_err_invalid_argument,        // parameter breaks the documented contract
+    fnd_seg_status_err_out_of_host_memory,      // upload queue allocation failed
+} fnd_seg_status;
 
 // ===========================
 // Upload Request
@@ -49,17 +64,16 @@ typedef struct fnd_seg_segmenter_create_info {
     uint64_t            split_granularity;  // Split pieces are multiples of this, 0 or 1 - split anywhere
 } fnd_seg_segmenter_create_info;
 
-// Creates segmenter, or reuses info->parent. NULL at failure
-fnd_seg_segmenter* fnd_seg_create_segmenter(const fnd_seg_segmenter_create_info* info);
-// Frees segmenter, null-able
+// Creates segmenter, or reuses info->parent
+fnd_seg_status fnd_seg_create_segmenter(fnd_seg_segmenter** segmenter, const fnd_seg_segmenter_create_info* info);
 void fnd_seg_free_segmenter(fnd_seg_segmenter*);
 
-// Queues upload; zero-byte uploads are ignored. Non-zero at success, segmenter untouched at failure
-int  fnd_seg_segmenter_upload(fnd_seg_segmenter*, fnd_seg_upload_request upload);
-// Hands out next batch; at least one piece unless empty. Out-params are 0 / NULL at failure
-void fnd_seg_segmenter_continue(fnd_seg_segmenter*, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload);
+// Queues upload; zero-byte uploads are ignored
+fnd_seg_status fnd_seg_segmenter_upload(fnd_seg_segmenter*, fnd_seg_upload_request upload);
+// Hands out next batch; at least one piece unless empty
+fnd_seg_status fnd_seg_segmenter_continue(fnd_seg_segmenter*, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload);
 // Non-zero when no upload is pending
-int  fnd_seg_segmenter_query_empty(fnd_seg_segmenter*);
+int fnd_seg_segmenter_query_empty(fnd_seg_segmenter*);
 
 #endif
 
@@ -136,24 +150,27 @@ static int grow_out_buffer(fnd_seg_segmenter* segmenter) {
 // ===========================
 // API
 
-fnd_seg_segmenter* fnd_seg_create_segmenter(const fnd_seg_segmenter_create_info* info) {
-    if (!info) return NULL;
+fnd_seg_status fnd_seg_create_segmenter(fnd_seg_segmenter** out, const fnd_seg_segmenter_create_info* info) {
+    if (!out)  return fnd_seg_status_err_invalid_argument;
+    *out = NULL;
+    if (!info) return fnd_seg_status_err_invalid_argument;
     uint64_t granularity = info->split_granularity ? info->split_granularity : 1;
 
     // Bandwidth below one granule could never make progress on a split (also rejects bandwidth 0)
-    if (info->bandwidth < granularity) {fnd_seg_free_segmenter(info->parent); return NULL;}
+    if (info->bandwidth < granularity) {fnd_seg_free_segmenter(info->parent); return fnd_seg_status_err_invalid_argument;}
 
     if (info->parent) {
         info->parent->uploads_count     = 0;
         info->parent->uploads_first     = 0;
         info->parent->bandwidth         = info->bandwidth;
         info->parent->split_granularity = granularity;
-        return info->parent;
+        *out = info->parent;
+        return fnd_seg_status_ok;
     }
 
     fnd_seg_segmenter* segmenter = malloc(sizeof(fnd_seg_segmenter));
     fnd_seg_upload_request* out_buffer = malloc(requests_bytes(INITIAL_CAPACITY));
-    if (!segmenter || !out_buffer) {free(segmenter); free(out_buffer); return NULL;}
+    if (!segmenter || !out_buffer) {free(segmenter); free(out_buffer); return fnd_seg_status_err_out_of_host_memory;}
 
     // Out buffer is allocated upfront, so continue can always hand out at least one piece
     *segmenter = (fnd_seg_segmenter){
@@ -162,7 +179,8 @@ fnd_seg_segmenter* fnd_seg_create_segmenter(const fnd_seg_segmenter_create_info*
         .out_buffer          = out_buffer,
         .out_buffer_capacity = INITIAL_CAPACITY,
     };
-    return segmenter;
+    *out = segmenter;
+    return fnd_seg_status_ok;
 }
 
 void fnd_seg_free_segmenter(fnd_seg_segmenter* segmenter) {
@@ -172,27 +190,26 @@ void fnd_seg_free_segmenter(fnd_seg_segmenter* segmenter) {
     free(segmenter);
 }
 
-int fnd_seg_segmenter_upload(fnd_seg_segmenter* segmenter, fnd_seg_upload_request upload) {
-    if (!segmenter)        return 0;
-    if (upload.bytes == 0) return 1;
+fnd_seg_status fnd_seg_segmenter_upload(fnd_seg_segmenter* segmenter, fnd_seg_upload_request upload) {
+    if (upload.bytes == 0) return fnd_seg_status_ok;
 
     // Validate once here, continue relies on it
-    if (!upload.source)                            return 0;
-    if (upload.bytes > UINT64_MAX - upload.offset) return 0;
+    if (!upload.source)                            return fnd_seg_status_err_invalid_argument;
+    if (upload.bytes > UINT64_MAX - upload.offset) return fnd_seg_status_err_invalid_argument;
 
-    if (segmenter->uploads_count == segmenter->uploads_capacity && !grow_uploads(segmenter)) return 0;
+    if (segmenter->uploads_count == segmenter->uploads_capacity && !grow_uploads(segmenter)) return fnd_seg_status_err_out_of_host_memory;
 
     uint64_t pos = segmenter->uploads_first + segmenter->uploads_count;
     if (pos >= segmenter->uploads_capacity) pos -= segmenter->uploads_capacity;
     segmenter->uploads[pos] = upload;
     segmenter->uploads_count++;
-    return 1;
+    return fnd_seg_status_ok;
 }
 
-void fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload) {
+fnd_seg_status fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uploads_count, fnd_seg_upload_request** out_first_upload) {
     if (out_uploads_count) *out_uploads_count = 0;
     if (out_first_upload)  *out_first_upload  = NULL;
-    if (!segmenter || !out_uploads_count || !out_first_upload) return;
+    if (!out_uploads_count || !out_first_upload) return fnd_seg_status_err_invalid_argument;
 
     uint64_t bytes_budget = segmenter->bandwidth;
     uint64_t pos          = segmenter->uploads_first;
@@ -235,10 +252,11 @@ void fnd_seg_segmenter_continue(fnd_seg_segmenter* segmenter, uint64_t* out_uplo
 
     *out_uploads_count = copy_count;
     *out_first_upload  = segmenter->out_buffer;
+    return fnd_seg_status_ok;
 }
 
 int fnd_seg_segmenter_query_empty(fnd_seg_segmenter* segmenter) {
-    return !segmenter || segmenter->uploads_count == 0;
+    return segmenter->uploads_count == 0;
 }
 
 #undef INITIAL_CAPACITY

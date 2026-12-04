@@ -74,8 +74,8 @@ int main(void) {
 
     for (int round = 0; round < 40; ++round) {
         size_t mem = 1 + (size_t)(rnd() % (1u << 20)); if (mem < 8) mem = 8;
-        fnd_par_partitioner* p = fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){.memory_bytes = mem});
-        CHECK(p);
+        fnd_par_partitioner* p = (void*)1;
+        CHECK(fnd_par_create_partitioner(&p, &(fnd_par_partitioner_create_info){.memory_bytes = mem}) == fnd_par_status_ok && p);
         fnd_par_partition* slot[SLOTS] = {0};
         for (iter = 0; iter < 20000; ++iter) {
             size_t i = (size_t)(rnd() % SLOTS);
@@ -85,9 +85,7 @@ int main(void) {
             else if (rnd() % 64 == 0) {
                 // Grow
                 size_t add = (size_t)(rnd() % 4096);
-                fnd_par_partitioner* np = fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){
-                    .memory_bytes = p->memory_bytes + add, .old_partitioner = p});
-                CHECK(np); p = np;
+                CHECK(fnd_par_partitioner_grow(p, p->memory_bytes + add) == fnd_par_status_ok);
             }
             else {
                 size_t sz = (size_t)(rnd() % ((rnd() & 1) ? 64 : 8192));
@@ -98,7 +96,10 @@ int main(void) {
                     case 2:  al = 1 + (size_t)(rnd() % 300); break;
                     default: al = (size_t)1 << (rnd() % 24); break;
                 }
-                fnd_par_partition* a = fnd_par_partitioner_alloc_partition(p, sz, al);
+                fnd_par_partition* a = (void*)1;
+                fnd_par_status st = fnd_par_partitioner_alloc_partition(p, sz, al, &a);
+                CHECK((st == fnd_par_status_ok) == (a != NULL));
+                CHECK(st != fnd_par_status_err_invalid_argument || sz == 0);
                 if (a) {
                     size_t o = fnd_par_partition_query_offset(a), s = fnd_par_partition_query_size(a);
                     CHECK(s >= sz && s >= 1);
@@ -111,7 +112,7 @@ int main(void) {
                     }
                     slot[i] = a;
                 }
-                else if (sz && sz <= p->memory_bytes) {
+                else if (st == fnd_par_status_err_out_of_space && sz <= p->memory_bytes) {
                     // Completeness: no free partition may fit it
                     size_t ss = sz < 8 ? 8 : sz, aa = al ? al : 1;
                     for (fnd_par_partition* q = p->physical_first_partition; q; q = q->next_physical)
@@ -127,19 +128,31 @@ int main(void) {
     }
 
     // Edge cases
-    CHECK(!fnd_par_create_partitioner(NULL));
-    CHECK(!fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){.memory_bytes = 7}));
-    fnd_par_partitioner* p = fnd_par_create_partitioner(&(fnd_par_partitioner_create_info){.memory_bytes = SIZE_MAX});
-    CHECK(p);
-    fnd_par_partition* a = fnd_par_partitioner_alloc_partition(p, SIZE_MAX, 1); CHECK(a);
-    CHECK(!fnd_par_partitioner_alloc_partition(p, 1, 1));
+    fnd_par_partitioner* p = (void*)1;
+    CHECK(fnd_par_create_partitioner(NULL, &(fnd_par_partitioner_create_info){.memory_bytes = 8}) == fnd_par_status_err_invalid_argument);
+    CHECK(fnd_par_create_partitioner(&p, NULL) == fnd_par_status_err_invalid_argument && !p);
+    p = (void*)1;
+    CHECK(fnd_par_create_partitioner(&p, &(fnd_par_partitioner_create_info){.memory_bytes = 7}) == fnd_par_status_err_invalid_argument && !p);
+    CHECK(fnd_par_create_partitioner(&p, &(fnd_par_partitioner_create_info){.memory_bytes = 64}) == fnd_par_status_ok);
+    fnd_par_partition* a = (void*)1;
+    CHECK(fnd_par_partitioner_grow(p, 32) == fnd_par_status_err_invalid_argument && p->memory_bytes == 64);
+    CHECK(fnd_par_partitioner_alloc_partition(p, 1, 1, NULL) == fnd_par_status_err_invalid_argument);
+    CHECK(fnd_par_partitioner_alloc_partition(p, 0, 1, &a)   == fnd_par_status_err_invalid_argument && !a);
+    CHECK(fnd_par_partitioner_alloc_partition(p, 65, 1, &a)  == fnd_par_status_err_out_of_space && !a);
+    verify(p);
+    fnd_par_free_partitioner(p);
+
+    CHECK(fnd_par_create_partitioner(&p, &(fnd_par_partitioner_create_info){.memory_bytes = SIZE_MAX}) == fnd_par_status_ok);
+    CHECK(fnd_par_partitioner_alloc_partition(p, SIZE_MAX, 1, &a) == fnd_par_status_ok);
+    fnd_par_partition* b;
+    CHECK(fnd_par_partitioner_alloc_partition(p, 1, 1, &b) == fnd_par_status_err_out_of_space && !b);
     fnd_par_partitioner_free_partition(p, a);
-    a = fnd_par_partitioner_alloc_partition(p, SIZE_MAX / 2, SIZE_MAX); CHECK(a && a->offset == 0);
-    fnd_par_partition* b = fnd_par_partitioner_alloc_partition(p, 100, (size_t)1 << 62); CHECK(b && b->offset == (size_t)1 << 63);
+    fnd_par_partitioner_free_partition(p, NULL);
+    CHECK(fnd_par_partitioner_alloc_partition(p, SIZE_MAX / 2, SIZE_MAX, &a) == fnd_par_status_ok && a->offset == 0);
+    CHECK(fnd_par_partitioner_alloc_partition(p, 100, (size_t)1 << 62, &b) == fnd_par_status_ok && b->offset == (size_t)1 << 63);
     verify(p);
     fnd_par_free_partitioner(p);
     fnd_par_free_partitioner(NULL);
-    CHECK(fnd_par_partition_query_offset(NULL) == 0 && fnd_par_partition_query_size(NULL) == 0);
     printf("OK\n");
     return 0;
 }

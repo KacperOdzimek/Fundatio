@@ -23,7 +23,7 @@ static size_t q_first, q_count;
 
 static void drain_one(fnd_seg_segmenter* s, uint64_t bandwidth, uint64_t gran) {
     uint64_t count = 77; fnd_seg_upload_request* out = (void*)1;
-    fnd_seg_segmenter_continue(s, &count, &out);
+    CHECK(fnd_seg_segmenter_continue(s, &count, &out) == fnd_seg_status_ok);
     if (q_count == 0) { CHECK(count == 0); return; }
     CHECK(count >= 1); CHECK(out);
     uint64_t total = 0;
@@ -48,26 +48,28 @@ static void drain_one(fnd_seg_segmenter* s, uint64_t bandwidth, uint64_t gran) {
 }
 
 int main(void) {
-    CHECK(!fnd_seg_create_segmenter(&(fnd_seg_segmenter_create_info){.bandwidth = 0}));
-    CHECK(!fnd_seg_create_segmenter(&(fnd_seg_segmenter_create_info){.bandwidth = 3, .split_granularity = 4}));
+    const fnd_seg_status invalid = fnd_seg_status_err_invalid_argument;
+    fnd_seg_segmenter* s = (void*)1;
+    CHECK(fnd_seg_create_segmenter(&s, &(fnd_seg_segmenter_create_info){.bandwidth = 0}) == invalid && !s);
+    CHECK(fnd_seg_create_segmenter(&s, &(fnd_seg_segmenter_create_info){.bandwidth = 3, .split_granularity = 4}) == invalid && !s);
 
     // Boundary validation
-    CHECK(!fnd_seg_create_segmenter(NULL));
-    CHECK(!fnd_seg_segmenter_upload(NULL, (fnd_seg_upload_request){.source = data, .bytes = 1}));
-    CHECK(fnd_seg_segmenter_query_empty(NULL));
-    { uint64_t c = 5; fnd_seg_upload_request* f = (void*)1; fnd_seg_segmenter_continue(NULL, &c, &f); CHECK(c == 0 && f == NULL); }
-    fnd_seg_segmenter* s = fnd_seg_create_segmenter(&(fnd_seg_segmenter_create_info){.bandwidth = 8});
-    CHECK(s);
-    CHECK(!fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = NULL, .bytes = 1}));
-    CHECK(!fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = data, .offset = UINT64_MAX, .bytes = 1}));
-    CHECK(fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = NULL, .bytes = 0}));
+    CHECK(fnd_seg_create_segmenter(&s, NULL) == invalid && !s);
+    CHECK(fnd_seg_create_segmenter(NULL, &(fnd_seg_segmenter_create_info){.bandwidth = 8}) == invalid);
+    CHECK(fnd_seg_create_segmenter(&s, &(fnd_seg_segmenter_create_info){.bandwidth = 8}) == fnd_seg_status_ok && s);
+    { uint64_t c = 5; fnd_seg_upload_request* f = (void*)1; CHECK(fnd_seg_segmenter_continue(s, &c, NULL) == invalid && c == 0);
+      CHECK(fnd_seg_segmenter_continue(s, NULL, &f) == invalid && f == NULL); }
+    CHECK(fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = NULL, .bytes = 1}) == invalid);
+    CHECK(fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = data, .offset = UINT64_MAX, .bytes = 1}) == invalid);
+    CHECK(fnd_seg_segmenter_upload(s, (fnd_seg_upload_request){.source = NULL, .bytes = 0}) == fnd_seg_status_ok);
     CHECK(fnd_seg_segmenter_query_empty(s));
     for (int round = 0; round < 300; ++round) {
         uint64_t gran = (rnd() % 3 == 0) ? 0 : 1 + rnd() % 64;
         uint64_t g    = gran ? gran : 1;
         uint64_t bw   = g + rnd() % ((rnd() & 1) ? 64 : 20000);
-        s = fnd_seg_create_segmenter(&(fnd_seg_segmenter_create_info){.bandwidth = bw, .split_granularity = gran, .parent = s});
-        CHECK(s); CHECK(fnd_seg_segmenter_query_empty(s));
+        fnd_seg_segmenter* parent = s;
+        CHECK(fnd_seg_create_segmenter(&s, &(fnd_seg_segmenter_create_info){.bandwidth = bw, .split_granularity = gran, .parent = parent}) == fnd_seg_status_ok);
+        CHECK(s == parent); CHECK(fnd_seg_segmenter_query_empty(s));
         q_first = q_count = 0;
         size_t total_in = 0;
         for (iter = 0; iter < 5000; ++iter) {
@@ -75,7 +77,7 @@ int main(void) {
                 uint64_t bytes = rnd() % ((rnd() & 1) ? 16 : 30000);
                 uint64_t start = rnd() % (sizeof(data) - 30000);
                 fnd_seg_upload_request r = {.target = rnd(), .offset = rnd() % 100000, .source = data + start, .bytes = bytes};
-                CHECK(fnd_seg_segmenter_upload(s, r));
+                CHECK(fnd_seg_segmenter_upload(s, r) == fnd_seg_status_ok);
                 if (bytes) queue[q_first + q_count++] = (expect){r.target, r.offset, r.bytes, data + start};
                 total_in += bytes;
             }
@@ -88,7 +90,9 @@ int main(void) {
         drain_one(s, bw, g);
         (void)total_in;
     }
-    fnd_seg_free_segmenter(s);
+    // Failed reuse consumes parent (checked by ASan leak detection)
+    fnd_seg_segmenter* parent = s;
+    CHECK(fnd_seg_create_segmenter(&s, &(fnd_seg_segmenter_create_info){.bandwidth = 0, .parent = parent}) == invalid && !s);
     fnd_seg_free_segmenter(NULL);
     printf("OK\n");
     return 0;
