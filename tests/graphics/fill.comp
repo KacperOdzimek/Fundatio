@@ -1,0 +1,9 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1) buffer storage_block { uint values[]; } storage_buffers[];
+layout(push_constant) uniform constants { uint storage; uint count; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.count) storage_buffers[pc.storage].values[i] = i * 2u + 1u;
+}

@@ -1,7 +1,7 @@
 /*
 ----------------------------------------------------------------
-Contents
-This file provides partitioner object, allowing memory partitioning, with TLSF algorithm and linear search fallback.
+Contents:
+This file provides partitioner object, partitioning a memory region with TLSF algorithm and linear search fallback.
 
 ----------------------------------------------------------------
 Code info:
@@ -9,56 +9,75 @@ Code info:
 - FUNDATIO_PARTITIONER_IMPL macro to build
 
 ----------------------------------------------------------------
-Usage
+Usage:
 - Create partitioner object per partitioned memory.
-    Partitioner does not make any memory moves, so it can even manage unaccessible memory, like gpu vram.
+    Partitioner only tracks offsets and never touches the memory, so it can manage inaccessible memory, like gpu vram
 - Create partitions with fnd_par_partitioner_alloc_partition
 - Free partitions with fnd_par_partitioner_free_partition
-- Partitions are partitioner owned - erasing partitioner frees all partitions.
-- Partitioner can be reallocated without recreating partitions
-    by recreating, with old_partitioner field set in create info
+- Partitions are partitioner owned - freeing partitioner frees all partitions
+- Grow partitioner with fnd_par_partitioner_grow, partitions stay valid
 
 ----------------------------------------------------------------
-Notes
-- Partitioner managed memory must be maximally aligned for partitioner to work
+Failure:
+- Fallible functions return fnd_par_status, out-params are cleared first so failure leaves them NULL
+- Failure leaves the partitioner unchanged
+- Object handles are trusted, parameters are checked
+
+----------------------------------------------------------------
+Notes:
+- Alignment is relative to offset 0; managed memory base must be aligned to the largest requested alignment
+- Alloc is O(1), falling back to linear search over free partitions only when alignment defeats binning; free is O(1)
 */
 
 #ifndef FUNDATIO_PARTITIONER_H
 #define FUNDATIO_PARTITIONER_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include <stddef.h>
 
-// Partitioner Object
+// ===========================
+// Status
+
+typedef enum fnd_par_status {
+    fnd_par_status_ok = 0,
+    fnd_par_status_err_invalid_argument,        // parameter breaks the documented contract
+    fnd_par_status_err_out_of_host_memory,      // bookkeeping allocation failed
+    fnd_par_status_err_out_of_space,            // no free range fits the request
+} fnd_par_status;
+
+// ===========================
+// Partitioner
 
 typedef struct fnd_par_partitioner fnd_par_partitioner;
 typedef struct fnd_par_partition fnd_par_partition;
 
 typedef struct fnd_par_partitioner_create_info {
-    // Total size of the managed memory region.
-    size_t memory_bytes;
-
-    // Optional source partitioner to migrate.
-    // If not NULL, the new partitioner attempts to claim all partitions from
-    // old_partitioner. On success, old_partitioner is destroyed and all
-    // fnd_par_partition handles remain valid. On failure, old_partitioner is left
-    // unchanged and fnd_par_create_partitioner() returns NULL.
-    fnd_par_partitioner* old_partitioner;
+    size_t memory_bytes;    // managed memory size, at least 8
 } fnd_par_partitioner_create_info;
 
-fnd_par_partitioner* fnd_par_create_partitioner(const fnd_par_partitioner_create_info* info);
-void fnd_par_free_partitioner(fnd_par_partitioner* partitioner);
+fnd_par_status fnd_par_create_partitioner(fnd_par_partitioner** partitioner, const fnd_par_partitioner_create_info* info);
+void fnd_par_free_partitioner(fnd_par_partitioner*);    // frees all its partitions too
 
-fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* partitioner, size_t required_size, size_t required_align);
-void fnd_par_partitioner_free_partition(fnd_par_partitioner*, fnd_par_partition*);
+// Grows managed memory to memory_bytes, never shrinks
+fnd_par_status fnd_par_partitioner_grow(fnd_par_partitioner*, size_t memory_bytes);
 
+// Partition of required_size at offset multiple of required_align (0 means 1)
+fnd_par_status fnd_par_partitioner_alloc_partition(fnd_par_partitioner*, size_t required_size, size_t required_align, fnd_par_partition** out_partition);
+void fnd_par_partitioner_free_partition(fnd_par_partitioner*, fnd_par_partition*);  // null-able partition, handle is invalid afterwards
+
+// ===========================
 // Partition Queries
 
-size_t fnd_par_partition_query_offset(fnd_par_partition*);
-size_t fnd_par_partition_query_size  (fnd_par_partition*);
+size_t fnd_par_partition_query_offset(fnd_par_partition*);  // offset in managed memory
+size_t fnd_par_partition_query_size  (fnd_par_partition*);  // at least the requested size
 
 #endif
 
-#ifdef FUNDATIO_PARTITIONER_IMPL
+#if defined(FUNDATIO_PARTITIONER_IMPL) && !defined(FUNDATIO_PARTITIONER_IMPL_INCLUDED)
+#define FUNDATIO_PARTITIONER_IMPL_INCLUDED
 
 #include <stdlib.h>
 #include <stdint.h>
@@ -88,7 +107,7 @@ typedef char fnd_par_check_bin_constants[(MAJOR_BINS_COUNT_SKIPPED >= MINOR_BINS
 // ===========================
 // Typedefs
 
-// Invariant: Partitions have stable pointers, since are heap alloc
+// Invariant: Partitions have stable pointers, since they are heap allocated
 // Invariant: if prev_free != self, then partition is free
 // Invariant: Offset is aligned
 // Invariant: Physical chain is gap-free and sorted - first->phys_offset == 0,
@@ -164,7 +183,7 @@ static inline void bitmap_set(size_t* bitmap, size_t idx, int val) {
     *bitmap = (val ? (*bitmap | mask) : (*bitmap & (~mask)));
 }
 
-// Bytes needed to move offset up to multiple of align, align >= 1. Cannot overflow.
+// Bytes needed to move offset up to multiple of align, align >= 1; cannot overflow
 static inline size_t align_pad(size_t offset, size_t align) {
     size_t rem = ((align & (align - 1)) == 0) ? (offset & (align - 1)) : (offset % align);
     return rem ? align - rem : 0;
@@ -173,7 +192,7 @@ static inline size_t align_pad(size_t offset, size_t align) {
 // ===========================
 // Indexing
 
-// Free list locant
+// Free list location - major and minor bin
 typedef struct locant {
     size_t  major_bin_index;
     size_t  minor_bin_index;
@@ -189,7 +208,7 @@ static inline locant binmap_down(size_t size) {
     return loc;
 }
 
-// First bin whose every partition is >= size (rounds up), for find queries.
+// First bin whose every partition is >= size (rounds up), for find queries
 // major_bin_index == MAJOR_BINS_COUNT means there is no such bin.
 static inline locant binmap_up(size_t size) {
     if (size < MINIMAL_ALLOC) size = MINIMAL_ALLOC;
@@ -248,8 +267,7 @@ static inline void node_release(fnd_par_partitioner* partitioner, fnd_par_partit
 // ===========================
 // Partitioner Operations
 
-// Push partitions onto free list - cannot fail
-// Partitions must be physically linked!
+// Pushes partition onto free list - cannot fail; partition must be physically linked
 static inline void push_to_free_list(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
     locant loc = binmap_down(partition->phys_size);
 
@@ -332,8 +350,7 @@ static inline void merge_neighbour_free(fnd_par_partitioner* partitioner, fnd_pa
     }
 }
 
-// Tries to find suitable free partition
-// returns not NULL partition at success
+// Finds free partition holding size bytes at align, NULL if none
 static inline fnd_par_partition* find_free_partition_for_size(const fnd_par_partitioner* partitioner, size_t size, size_t align) {
     // 1. O(1) - smallest size class that can hold size, take its head if its offset happens to align.
     //    Always succeeds for align 1, gives the tightest fit.
@@ -363,14 +380,14 @@ _fallback_down_bin: {
             }
         }
     }
-    return NULL; // Truly, there is no way
+    return NULL; // No free partition fits
 }
 }
 
 // Given free partition (already removed from free list) and its required params, trims align padding
 // and extra space. Trimmed bytes >= MINIMAL_ALLOC become free partitions, smaller ones stay in
 // this partition's physical region, so they come back on free.
-// May only fail if new partitions fail to allocate - then partition is untouched and shall return to free list
+// Fails only if trimmed partition nodes fail to allocate - then partition is untouched and shall return to free list
 static inline int trim_partition(fnd_par_partitioner* partitioner, fnd_par_partition* partition, size_t size, size_t align) {
     size_t trim_begin   = align_pad(partition->phys_offset, align);
     size_t final_offset = partition->phys_offset + trim_begin;
@@ -422,14 +439,17 @@ static inline int trim_partition(fnd_par_partitioner* partitioner, fnd_par_parti
 }
 
 // ===========================
-// Partitioner Creation
+// API
 
-static fnd_par_partitioner* create_partitioner_brand_new(const fnd_par_partitioner_create_info* info) {
+fnd_par_status fnd_par_create_partitioner(fnd_par_partitioner** out, const fnd_par_partitioner_create_info* info) {
+    if (!out)                                       return fnd_par_status_err_invalid_argument;
+    *out = NULL;
+    if (!info || info->memory_bytes < MINIMAL_ALLOC) return fnd_par_status_err_invalid_argument;
+
     fnd_par_partitioner* partitioner = calloc(1, sizeof(fnd_par_partitioner));
     fnd_par_partition*   partition   = calloc(1, sizeof(fnd_par_partition));
-
     if (!partitioner || !partition) {
-        free(partitioner); free(partition); return NULL;
+        free(partitioner); free(partition); return fnd_par_status_err_out_of_host_memory;
     }
 
     partition->phys_offset = 0;
@@ -441,16 +461,16 @@ static fnd_par_partitioner* create_partitioner_brand_new(const fnd_par_partition
     partitioner->physical_last_partition  = partition;
     push_to_free_list(partitioner, partition);
 
-    return partitioner;
+    *out = partitioner;
+    return fnd_par_status_ok;
 }
 
-static fnd_par_partitioner* create_partitioner_from_old(const fnd_par_partitioner_create_info* info) {
-    fnd_par_partitioner* partitioner = info->old_partitioner;
-    if (info->memory_bytes <  partitioner->memory_bytes) return NULL;
-    if (info->memory_bytes == partitioner->memory_bytes) return partitioner;
+fnd_par_status fnd_par_partitioner_grow(fnd_par_partitioner* partitioner, size_t memory_bytes) {
+    if (memory_bytes <  partitioner->memory_bytes) return fnd_par_status_err_invalid_argument;
+    if (memory_bytes == partitioner->memory_bytes) return fnd_par_status_ok;
 
     fnd_par_partition* last  = partitioner->physical_last_partition;
-    size_t             extra = info->memory_bytes - partitioner->memory_bytes;
+    size_t             extra = memory_bytes - partitioner->memory_bytes;
 
     if (is_partition_free(last)) {
         // Extend free last partition
@@ -465,7 +485,7 @@ static fnd_par_partitioner* create_partitioner_from_old(const fnd_par_partitione
     else {
         // Add partition with extra space at the end
         fnd_par_partition* extra_space = node_acquire(partitioner);
-        if (!extra_space) return NULL;
+        if (!extra_space) return fnd_par_status_err_out_of_host_memory;
         extra_space->phys_offset   = partitioner->memory_bytes;
         extra_space->phys_size     = extra;
         extra_space->prev_physical = last;
@@ -475,19 +495,8 @@ static fnd_par_partitioner* create_partitioner_from_old(const fnd_par_partitione
         push_to_free_list(partitioner, extra_space);
     }
 
-    // Update partitioner info
-    partitioner->memory_bytes = info->memory_bytes;
-
-    return partitioner;
-}
-
-// ===========================
-// API
-
-fnd_par_partitioner* fnd_par_create_partitioner(const fnd_par_partitioner_create_info* info) {
-    if (!info || info->memory_bytes < MINIMAL_ALLOC) return NULL;
-    if (info->old_partitioner) return create_partitioner_from_old(info);
-    return create_partitioner_brand_new(info);
+    partitioner->memory_bytes = memory_bytes;
+    return fnd_par_status_ok;
 }
 
 void fnd_par_free_partitioner(fnd_par_partitioner* partitioner) {
@@ -505,56 +514,56 @@ void fnd_par_free_partitioner(fnd_par_partitioner* partitioner) {
     free(partitioner);
 }
 
-fnd_par_partition* fnd_par_partitioner_alloc_partition(fnd_par_partitioner* partitioner, size_t required_size, size_t required_align) {
-    if (!partitioner || required_size == 0 || required_size > partitioner->memory_bytes) return NULL;
+fnd_par_status fnd_par_partitioner_alloc_partition(fnd_par_partitioner* partitioner, size_t required_size, size_t required_align, fnd_par_partition** out) {
+    if (!out)                                       return fnd_par_status_err_invalid_argument;
+    *out = NULL;
+    if (required_size == 0)                         return fnd_par_status_err_invalid_argument;
+    if (required_size > partitioner->memory_bytes)  return fnd_par_status_err_out_of_space;
     fnd_par_partition* part = NULL;
 
     // Apply minimum allocation size and alignment
     if (required_size  < MINIMAL_ALLOC) required_size = MINIMAL_ALLOC;
     if (required_align == 0)            required_align = 1;
 
-    // Only offset 0 can be aligned - check only first
+    // Only offset 0 is aligned within memory - check only first partition
     if (required_align >= partitioner->memory_bytes) {
         part = partitioner->physical_first_partition;
-        if (!is_partition_free(part) || part->phys_size < required_size) return NULL;
+        if (!is_partition_free(part) || part->phys_size < required_size) return fnd_par_status_err_out_of_space;
     }
     else {
         part = find_free_partition_for_size(partitioner, required_size, required_align);
-        if (!part) return NULL; // No suitable free partition
+        if (!part) return fnd_par_status_err_out_of_space;
     }
 
-    // As is no longer free
+    // Take out of free list before trimming
     remove_from_free_list(partitioner, part);
 
     // Trim partition
     if (!trim_partition(partitioner, part, required_size, required_align)) {
-        push_to_free_list(partitioner, part); return NULL;
+        push_to_free_list(partitioner, part); return fnd_par_status_err_out_of_host_memory;
     }
 
-    // Mark used
     mark_partition_used(part);
-
-    // Return partition
-    return part;
+    *out = part;
+    return fnd_par_status_ok;
 }
 
 void fnd_par_partitioner_free_partition(fnd_par_partitioner* partitioner, fnd_par_partition* partition) {
-    if (!partitioner || !partition) return;
-    assert(!is_partition_free(partition) && "partition double free");
-    if (is_partition_free(partition)) return;
+    if (!partition) return;
 
     mark_partition_free(partition);
     merge_neighbour_free(partitioner, partition);
     push_to_free_list(partitioner, partition);
 }
 
+// ===========================
 // Partition Queries
 
 size_t fnd_par_partition_query_offset(fnd_par_partition* partition) {
     return partition->offset;
 }
 
-size_t fnd_par_partition_query_size  (fnd_par_partition* partition) {
+size_t fnd_par_partition_query_size(fnd_par_partition* partition) {
     return partition->size;
 }
 

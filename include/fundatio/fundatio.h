@@ -11,6 +11,11 @@ Code info:
 
 #ifdef FUNDATIO_IMPL
 
+// threads.h and filesystem.h need POSIX 2008 on Linux, before any header pulls in libc
+#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE)
+    #define _DEFAULT_SOURCE
+#endif
+
 #define FUNDATIO_GRAPHICS_IMPL
 #include "fundatio/platform/graphics.h"
 
@@ -20,22 +25,23 @@ Code info:
 #define FUNDATIO_FILESYSTEM_IMPL
 #include "fundatio/platform/filesystem.h"
 
-#define FUNDATIO_INPUTS_IMPL
-#include "fundatio/platform/inputs.h"
-
 #define FUNDATIO_PARTITIONER_IMPL
 #include "fundatio/algorithm/partitioner.h"
 
 #define FUNDATIO_SEGMENTER_IMPL
 #include "fundatio/algorithm/segmenter.h"
 
+#include "fundatio/mathematics/linear_algebra.h"
+#include "fundatio/mathematics/camera.h"
+
 #else
 
 #include "fundatio/platform/graphics.h"
 #include "fundatio/platform/threads.h"
 #include "fundatio/platform/filesystem.h"
-#include "fundatio/platform/inputs.h"
 #include "fundatio/algorithm/partitioner.h"
 #include "fundatio/algorithm/segmenter.h"
+#include "fundatio/mathematics/linear_algebra.h"
+#include "fundatio/mathematics/camera.h"
 
 #endif

@@ -20,5 +20,6 @@
 !documentation
 !documentation/**
 
-examples/build
-examples/build**
+!tests
+!tests/**
+tests/*_test
