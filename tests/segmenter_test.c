@@ -1,6 +1,6 @@
 /*
 Stress test for segmenter.h, verifies invariants after every operation.
-Run: gcc -std=c99 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/segmenter_test.c -o segmenter_test && ./segmenter_test
+Run: gcc -std=c11 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/segmenter_test.c -o segmenter_test && ./segmenter_test
 */
 
 #define FUNDATIO_SEGMENTER_IMPL

@@ -1,7 +1,7 @@
 /*
 Runtime test for graphics.h on every supported hardware, run with validation layers.
 Build shaders: for s in tri.vert tri.frag depth.frag fill.comp; do glslc --target-env=vulkan1.3 tests/graphics/$s -o tests/graphics/$s.spv; done
-Build:  gcc -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -g -fsanitize=address,undefined -Iinclude tests/graphics_test.c -o graphics_test -lglfw -ldl -pthread
+Build:  gcc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -g -fsanitize=address,undefined -Iinclude tests/graphics_test.c -o graphics_test -lglfw -ldl -pthread
 Run:    ./graphics_test tests/graphics [window]
 Passes when it prints OK and the output has no "Validation Error".
 */
@@ -280,6 +280,11 @@ static void test_failures(fnd_gfx_hardware* hw, fnd_gfx_pipeline* graphics, fnd_
     CHECK_IS(fnd_gfx_commands_submit(1, &ok_list, &(fnd_gfx_submit_info){.work_group = 200}), fnd_gfx_status_err_invalid_argument);
     CHECK_IS(fnd_gfx_commands_submit(1, &ok_list, &(fnd_gfx_submit_info){.wait_count = 1}), fnd_gfx_status_err_invalid_argument);
     CHECK_IS(fnd_gfx_commands_submit(0, &ok_list, &(fnd_gfx_submit_info){0}), fnd_gfx_status_err_invalid_argument);
+
+    // Commands outside the recorder callback record nothing; the finished list stays usable
+    CHECK_IS(fnd_gfx_tcmd_copy_staging_to_buffer(ok_list, staging, buffer, 0, 0, 16), fnd_gfx_status_err_invalid_state);
+    CHECK_OK(fnd_gfx_commands_submit(1, &ok_list, &(fnd_gfx_submit_info){0}));
+    CHECK_OK(fnd_gfx_hardware_wait_idle(hw));
     fnd_gfx_free_commands(ok_list);
 
     // Timeline must increase

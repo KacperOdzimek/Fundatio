@@ -1,6 +1,6 @@
 /*
 Test for threads.h: API contract, statuses and contention of every primitive.
-Run: gcc -std=c99 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/threads_test.c -o threads_test -lpthread && ./threads_test
+Run: gcc -std=c11 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/threads_test.c -o threads_test -lpthread && ./threads_test
 */
 
 #define FUNDATIO_THREADS_IMPL

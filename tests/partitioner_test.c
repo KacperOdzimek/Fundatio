@@ -1,6 +1,6 @@
 /*
 Stress test for partitioner.h, verifies invariants after every operation.
-Run: gcc -std=c99 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/partitioner_test.c -o partitioner_test && ./partitioner_test
+Run: gcc -std=c11 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/partitioner_test.c -o partitioner_test && ./partitioner_test
 */
 
 #define FUNDATIO_PARTITIONER_IMPL

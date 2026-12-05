@@ -1,6 +1,6 @@
 /*
 Test for filesystem.h (Linux backend) on a temporary directory: path rules, sandboxing, change events, file maps.
-Run: gcc -std=c99 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/filesystem_test.c -o filesystem_test && ./filesystem_test
+Run: gcc -std=c11 -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/filesystem_test.c -o filesystem_test && ./filesystem_test
 */
 
 #define FUNDATIO_FILESYSTEM_IMPL
@@ -146,6 +146,13 @@ static void test_paths(void) {
     CHECK_IS(fnd_vfs_filesystem_update(fs, &count, NULL), fnd_vfs_status_err_invalid_argument); CHECK(count == 0);
     CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), ok); CHECK(count == 0);
     fnd_vfs_free_filesystem(fs);
+
+    // Filesystem root mount translates without a doubled separator
+    fnd_vfs_mount_info top = {0, "top", "/"};
+    CHECK_IS(fnd_vfs_create_filesystem(&fs, &(fnd_vfs_filesystem_create_info){1, &top}), ok);
+    CHECK_IS(fnd_vfs_filesystem_system(fs, "top/tmp", sizeof(buf), buf), ok); CHECK(strcmp(buf, "/tmp") == 0);
+    CHECK(entry_of(fs, "top/tmp", ok) == fnd_vfs_entry_directory);
+    fnd_vfs_free_filesystem(fs);
     printf("paths ok\n");
 }
 
@@ -209,6 +216,7 @@ static void test_watch(void) {
 
     // Kernel queue overflow is reported as overflow of the mount, never silently lost
     for (int i = 0; i < 20000; ++i) { char rel[64]; snprintf(rel, sizeof(rel), "watched/flood%d", i % 100); write_file(rel, "z"); }
+    CHECK(mkdir(at("watched/late"), 0700) == 0);   // its event is dropped by the full queue
     uint32_t count; const fnd_vfs_change_info* infos;
     CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), fnd_vfs_status_ok);
     int mount_overflow = 0;
@@ -216,11 +224,34 @@ static void test_watch(void) {
     CHECK(mount_overflow);
     CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), fnd_vfs_status_ok);  // frees the borrowed name safely
 
+    // Directories created while events were lost are watched after the overflow
+    write_file("watched/late/x.txt", "x");
+    poll_events(fs);
+    CHECK(seen_find("w/late/x.txt") >= 0);
+
     fnd_vfs_free_filesystem(fs);
 
     // Missing watched root is not an error
     fnd_vfs_mount_info missing = {1, "m", at("does_not_exist")};
     CHECK_IS(fnd_vfs_create_filesystem(&fs, &(fnd_vfs_filesystem_create_info){1, &missing}), fnd_vfs_status_ok);
+    CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), fnd_vfs_status_ok); CHECK(count == 0);
+    fnd_vfs_free_filesystem(fs);
+
+    // Root moved away: reported as overflow, and nothing from its new place is reported under the mount
+    CHECK(mkdir(at("roaming"), 0700) == 0 && mkdir(at("roaming/sub"), 0700) == 0);
+    fnd_vfs_mount_info roaming = {1, "r", at("roaming")};
+    CHECK_IS(fnd_vfs_create_filesystem(&fs, &(fnd_vfs_filesystem_create_info){1, &roaming}), fnd_vfs_status_ok);
+    CHECK(rename(at("roaming"), at("roamed")) == 0);
+    write_file("roamed/x.txt", "x");
+    write_file("roamed/sub/y.txt", "y");
+    CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), fnd_vfs_status_ok);
+    int root_overflow = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(infos[i].change == fnd_vfs_change_overflow);
+        root_overflow |= strcmp(infos[i].filepath, "r") == 0;
+    }
+    CHECK(root_overflow);
+    write_file("roamed/sub/z.txt", "z");
     CHECK_IS(fnd_vfs_filesystem_update(fs, &count, &infos), fnd_vfs_status_ok); CHECK(count == 0);
     fnd_vfs_free_filesystem(fs);
     printf("watch ok\n");

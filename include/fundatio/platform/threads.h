@@ -1,7 +1,7 @@
 /*
 ----------------------------------------------------------------
 Contents:
-This file provides cross-platform C99 threading primitives: thread, mutex, condition variable,
+This file provides cross-platform C11 threading primitives: thread, mutex, condition variable,
 read-write lock, semaphore, and barrier objects. Each primitive wraps the native OS backend (win32 or pthreads).
 
 ----------------------------------------------------------------
@@ -46,6 +46,10 @@ Notes:
 #ifndef FUNDATIO_THREADS_H
 #define FUNDATIO_THREADS_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -70,11 +74,7 @@ typedef enum fnd_thr_status {
 // ===========================
 // Thread-Local Storage
 
-#if defined(_MSC_VER)
-    #define FND_THR_THREAD_LOCAL __declspec(thread)
-#else
-    #define FND_THR_THREAD_LOCAL __thread
-#endif
+#define FND_THR_THREAD_LOCAL _Thread_local
 
 // ===========================
 // Thread

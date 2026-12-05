@@ -1,6 +1,6 @@
 # Fundatio
 
-**Fundatio** is a minimalistic set of C99 single-header libraries for application development: one graphics API, one threading API, one filesystem API and the algorithms and mathematics between them. Each library is a thin abstraction over the platform with explicit error handling, so that state stays consistent when an operation fails.
+**Fundatio** is a minimalistic set of C11 single-header libraries for application development: one graphics API, one threading API, one filesystem API and the algorithms and mathematics between them. Each library is a thin abstraction over the platform with explicit error handling, so that state stays consistent when an operation fails.
 
 ## Design Points
 
@@ -9,6 +9,7 @@
 3. Create functions take the created object as their first argument and pair with a `fnd_<lib>_free_*` that accepts `NULL`.
 4. Object handles are trusted, parameters are checked in every build.
 5. No hidden allocations on hot paths; libraries are modular, build only the ones you need.
+6. C only: every header requires a C11 compiler and rejects older C standards and C++.
 
 ## Contents
 
@@ -67,7 +68,7 @@ To build every library at once, use `fundatio/fundatio.h`:
 Each test states its build command in its header comment. The CPU libraries run under AddressSanitizer and UndefinedBehaviorSanitizer:
 
 ```bash
-for t in partitioner segmenter threads filesystem mathematics; do gcc -std=c99 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/${t}_test.c -o ${t}_test -pthread -lm && ./${t}_test || break; done
+for t in partitioner segmenter threads filesystem mathematics; do gcc -std=c11 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/${t}_test.c -o ${t}_test -pthread -lm && ./${t}_test || break; done
 ```
 
 The graphics test runs on every supported GPU with validation layers enabled and passes when it prints `OK` with no `Validation Error` in the output. Its shaders are compiled with `glslc` first:
@@ -77,7 +78,7 @@ for s in tri.vert tri.frag depth.frag fill.comp; do glslc --target-env=vulkan1.3
 ```
 
 ```bash
-gcc -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -g -fsanitize=address,undefined -Iinclude tests/graphics_test.c -o graphics_test -lglfw -ldl -pthread && ./graphics_test tests/graphics window
+gcc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -g -fsanitize=address,undefined -Iinclude tests/graphics_test.c -o graphics_test -lglfw -ldl -pthread && ./graphics_test tests/graphics window
 ```
 
 > LeakSanitizer may report leaks inside GTK, fontconfig, dbus or unloaded Vulkan drivers when a window is created; none of them originate in Fundatio.

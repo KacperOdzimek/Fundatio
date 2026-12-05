@@ -61,7 +61,7 @@ Change watching:
 - Renames are reported as removed (old path) + created (new path).
 - Within one update, an event identical to the previous event for the same path is merged.
 - Watching starts when fnd_vfs_create_filesystem returns. A watched mount root that does not exist then,
-  or that is later deleted or moved, is not watched.
+  or that is later deleted or moved, is not watched; on Linux a root moved away is reported as overflow of the mount.
 
 ----------------------------------------------------------------
 File maps:
@@ -92,15 +92,15 @@ Dependencies:
 #ifndef FUNDATIO_FILESYSTEM_H
 #define FUNDATIO_FILESYSTEM_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 // ===========================
 // Header Dependency
 
 #include <stdint.h>
 #include <stddef.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 // ===========================
 // Typedefs
@@ -183,10 +183,6 @@ fnd_vfs_status fnd_vfs_file_mmap_registry_map(
 // Unmaps out_mapped of fnd_vfs_file_mmap_registry_map, null-able
 void fnd_vfs_file_mmap_registry_unmap(fnd_vfs_file_mmap_registry*, const void* mapped);
 
-#ifdef __cplusplus
-}
-#endif
-
 #endif // FUNDATIO_FILESYSTEM_H
 
 #if defined(FUNDATIO_FILESYSTEM_IMPL) && !defined(FUNDATIO_FILESYSTEM_IMPL_INCLUDED)
@@ -254,14 +250,15 @@ static char* fnd_vfs__strdup(const char* s) {
     return d;
 }
 
-// "a/b", skipping the separator when either side is empty. NULL when out of memory.
+// "a/b", skipping the separator when either side is empty or a already ends with one ("/" root:
+// a doubled "//" would name a UNC server on Windows). NULL when out of memory.
 static char* fnd_vfs__join(const char* a, const char* b) {
     size_t al = strlen(a), bl = strlen(b);
     char* r = (char*)malloc(al + bl + 2);
     if (!r) return NULL;
     memcpy(r, a, al);
     size_t n = al;
-    if (al && bl) r[n++] = '/';
+    if (al && bl && a[al - 1] != '/') r[n++] = '/';
     memcpy(r + n, b, bl);
     r[n + bl] = '\0';
     return r;
@@ -588,6 +585,21 @@ static int fnd_vfs__insert_watch(fnd_vfs__watch_table* t, int wd, const char* re
     return 1;
 }
 
+// Frees every watch node, the inotify instance is left as it is
+static void fnd_vfs__clear_watches(fnd_vfs__watch_table* t) {
+    for (uint32_t b = 0; b < t->bucket_count; ++b) {
+        fnd_vfs__watch* n = t->buckets[b];
+        while (n) {
+            fnd_vfs__watch* next = n->next;
+            free(n->rel_path);
+            free(n);
+            n = next;
+        }
+        t->buckets[b] = NULL;
+    }
+    t->count = 0;
+}
+
 static void fnd_vfs__erase_watch(fnd_vfs__watch_table* t, int wd) {
     if (!t->bucket_count) return;
     fnd_vfs__watch** pp = &t->buckets[(uint32_t)wd % t->bucket_count];
@@ -646,7 +658,8 @@ static void fnd_vfs__watch_tree(fnd_vfs_filesystem* fs, uint32_t mount_index, co
         char* sys = fnd_vfs__join(m->system_path, rel);
         int wd = -1;
         if (sys) {
-            uint32_t mask = FND_VFS__WATCH_MASK | (rel[0] ? IN_DONT_FOLLOW : 0); // the mount root itself may be a symlink
+            // The mount root itself may be a symlink; only the root reports being moved away
+            uint32_t mask = FND_VFS__WATCH_MASK | (rel[0] ? IN_DONT_FOLLOW : IN_MOVE_SELF);
             wd = inotify_add_watch(t->fd, sys, mask);
         }
 
@@ -754,15 +767,7 @@ void fnd_vfs_free_filesystem(fnd_vfs_filesystem* fs) {
 
     for (uint32_t i = 0; i < fs->mounts.count && fs->tables; ++i) {
         fnd_vfs__watch_table* t = &fs->tables[i];
-        for (uint32_t b = 0; b < t->bucket_count; ++b) {
-            fnd_vfs__watch* n = t->buckets[b];
-            while (n) {
-                fnd_vfs__watch* next = n->next;
-                free(n->rel_path);
-                free(n);
-                n = next;
-            }
-        }
+        fnd_vfs__clear_watches(t);
         free(t->buckets);
         if (t->fd >= 0) close(t->fd); // closing the instance removes all of its watches
     }
@@ -777,11 +782,16 @@ static void fnd_vfs__handle_event(fnd_vfs_filesystem* fs, uint32_t mount_index, 
     fnd_vfs__mount* m = &fs->mounts.items[mount_index];
     fnd_vfs__watch_table* t = &fs->tables[mount_index];
 
-    if (ev->mask & IN_Q_OVERFLOW) { m->lost = 1; return; }
-
     fnd_vfs__watch* w = fnd_vfs__find_watch(t, ev->wd);
     if (ev->mask & IN_IGNORED) { // directory deleted, its filesystem unmounted, or watch removed by us
         if (w) fnd_vfs__erase_watch(t, ev->wd);
+        return;
+    }
+    if (w && (ev->mask & IN_MOVE_SELF)) { // mount root moved away: its content is gone from the mount, stop watching
+        fnd_vfs__clear_watches(t);
+        close(t->fd);   // drops every watch at once; later events of this read find no watch and are ignored
+        t->fd = -1;
+        m->lost = 1;
         return;
     }
     if (!w || ev->len == 0) return; // stale watch, or event about the watched directory itself
@@ -811,9 +821,9 @@ fnd_vfs_status fnd_vfs_filesystem_update(fnd_vfs_filesystem* fs, uint32_t* out_c
 
     uint32_t buf[4096]; // 16 KiB, aligned for struct inotify_event
     for (uint32_t i = 0; i < fs->mounts.count; ++i) {
-        if (fs->tables[i].fd < 0) continue;
-        for (;;) {
-            ssize_t len = read(fs->tables[i].fd, buf, sizeof(buf));
+        fnd_vfs__watch_table* t = &fs->tables[i];
+        while (t->fd >= 0) {
+            ssize_t len = read(t->fd, buf, sizeof(buf));
             if (len < 0 && errno == EINTR) continue;
             if (len < 0 && errno != EAGAIN) fs->mounts.items[i].lost = 1; // events may be missing
             if (len <= 0) break; // EAGAIN: nothing more to read
@@ -822,6 +832,17 @@ fnd_vfs_status fnd_vfs_filesystem_update(fnd_vfs_filesystem* fs, uint32_t* out_c
             while (off < len) {
                 const struct inotify_event* ev = (const struct inotify_event*)((const char*)buf + off);
                 off += (ssize_t)(sizeof(struct inotify_event) + ev->len);
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    // Directories created while events were dropped have no watch: start a fresh instance and walk again.
+                    // Closing drops every watch at once, without an IN_IGNORED event each that could overflow the queue again;
+                    // the rest of buf belongs to the closed instance, whose watch descriptors mean nothing now.
+                    fs->mounts.items[i].lost = 1;
+                    fnd_vfs__clear_watches(t);
+                    close(t->fd);
+                    t->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                    if (t->fd >= 0) fnd_vfs__watch_tree(fs, i, "", 0);
+                    break;
+                }
                 fnd_vfs__handle_event(fs, i, ev);
             }
         }

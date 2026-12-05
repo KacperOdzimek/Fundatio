@@ -32,6 +32,10 @@ Notes:
 #ifndef FUNDATIO_PARTITIONER_H
 #define FUNDATIO_PARTITIONER_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include <stddef.h>
 
 // ===========================
@@ -72,7 +76,8 @@ size_t fnd_par_partition_query_size  (fnd_par_partition*);  // at least the requ
 
 #endif
 
-#ifdef FUNDATIO_PARTITIONER_IMPL
+#if defined(FUNDATIO_PARTITIONER_IMPL) && !defined(FUNDATIO_PARTITIONER_IMPL_INCLUDED)
+#define FUNDATIO_PARTITIONER_IMPL_INCLUDED
 
 #include <stdlib.h>
 #include <stdint.h>

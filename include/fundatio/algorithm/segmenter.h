@@ -33,6 +33,10 @@ Failure:
 #ifndef FUNDATIO_SEGMENTER_H
 #define FUNDATIO_SEGMENTER_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include <stdint.h>
 
 // ===========================
@@ -77,7 +81,8 @@ int fnd_seg_segmenter_query_empty(fnd_seg_segmenter*);
 
 #endif
 
-#ifdef FUNDATIO_SEGMENTER_IMPL
+#if defined(FUNDATIO_SEGMENTER_IMPL) && !defined(FUNDATIO_SEGMENTER_IMPL_INCLUDED)
+#define FUNDATIO_SEGMENTER_IMPL_INCLUDED
 #include <stdlib.h>
 
 // ===========================

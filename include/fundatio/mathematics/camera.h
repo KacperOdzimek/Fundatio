@@ -22,6 +22,10 @@ Notes:
 #ifndef FUNDATIO_CAMERA_H
 #define FUNDATIO_CAMERA_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include "fundatio/mathematics/linear_algebra.h"
 
 #define FND_CAM_PITCH_LIMIT_MAX     (FND_LIA_PI * 0.5f - 0.001f)    // largest pitch_limit accepted by rotate

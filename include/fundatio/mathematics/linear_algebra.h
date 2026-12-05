@@ -19,6 +19,10 @@ Notes:
 #ifndef FUNDATIO_LINEAR_ALGEBRA_H
 #define FUNDATIO_LINEAR_ALGEBRA_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 #include <math.h>
 
 // ===========================

@@ -72,6 +72,10 @@ Dependencies:
 #ifndef FUNDATIO_GRAPHICS_H
 #define FUNDATIO_GRAPHICS_H
 
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
+    #error "fundatio: C11 or newer C compiler required"
+#endif
+
 // ===========================
 // Dependency
 
@@ -1778,6 +1782,7 @@ struct fnd_gfx_commands {
     uint8_t                 aindex;
 
     // Recording state, reset at every recording
+    int                     recording;          // inside the recorder callback
     fnd_gfx_status          status;             // first failure, later commands are skipped
     int                     rendering;
     int                     viewport_set;
@@ -1851,7 +1856,7 @@ fnd_gfx_status fnd_gfx_create_commands(fnd_gfx_commands** out, fnd_gfx_hardware*
 
     // Recording state starts clean
     VkCommandBuffer buffer = list->buffer;
-    *list = (fnd_gfx_commands){.hardware = hardware, .buffer = buffer, .domain = list->domain, .aindex = list->aindex};
+    *list = (fnd_gfx_commands){.hardware = hardware, .buffer = buffer, .domain = list->domain, .aindex = list->aindex, .recording = 1};
 
     // Bindless set stays bound, all pipelines share one layout
     if (hardware->descriptor_set && list->domain != fnd_gfx_command_domain_transfer) {
@@ -1862,6 +1867,7 @@ fnd_gfx_status fnd_gfx_create_commands(fnd_gfx_commands** out, fnd_gfx_hardware*
     }
 
     info->record(list, info->params);
+    list->recording = 0;
 
     // Failed or unbalanced recording is dropped, never ended
     if (!list->status && list->rendering) list->status = fnd_gfx_status_err_invalid_state;
@@ -2565,14 +2571,16 @@ void fnd_gfx_free_pipeline(fnd_gfx_pipeline* pipeline) {
 
 // ===========================
 // Command Checks
-// First failure is kept, later commands are skipped and return it
+// First failure is kept, later commands are skipped and return it.
+// Outside the recorder callback the buffer is ended and may be pending, so nothing is recorded or kept.
 
 static fnd_gfx_status cmd_fail(fnd_gfx_commands* commands, fnd_gfx_status status) {
     if (!commands->status) commands->status = status;
     return commands->status;
 }
 
-#define CMD_BEGIN(commands)                     do { if ((commands)->status) return (commands)->status; } while (0)
+#define CMD_BEGIN(commands)                     do { if (!(commands)->recording) return fnd_gfx_status_err_invalid_state;    \
+                                                     if ((commands)->status)     return (commands)->status; } while (0)
 #define CMD_REQUIRE(commands, condition, error) do { if (!(condition)) return cmd_fail((commands), (error)); } while (0)
 #define CMD_STATE(commands, condition)          CMD_REQUIRE(commands, condition, fnd_gfx_status_err_invalid_state)
 #define CMD_ARGUMENT(commands, condition)       CMD_REQUIRE(commands, condition, fnd_gfx_status_err_invalid_argument)
@@ -2773,9 +2781,10 @@ static int texture_copy_valid(
         if (grain[i] && (offset[i] % grain[i] || (size[i] % grain[i] && !edge)))    return 0;
     }
 
+    // Both are powers of two, so the larger one is their least common multiple
     uint64_t texel = fnd_gfx_texture_format_get_pixel_bytes(texture->format);
     uint64_t align = format_aspects(texture->format) & VK_IMAGE_ASPECT_DEPTH_BIT ? 4 : texel;
-    if (align % commands->hardware->copy_align[commands->domain]) align *= commands->hardware->copy_align[commands->domain];
+    if (align < commands->hardware->copy_align[commands->domain]) align = commands->hardware->copy_align[commands->domain];
     uint64_t bytes = (uint64_t)size[0] * size[1] * size[2] * texel;   // Cannot overflow, sizes are within hardware image extents
     return staging_offset % align == 0 && range_fits(staging_offset, bytes, staging->bytes);
 }
@@ -3081,7 +3090,10 @@ static fnd_gfx_status window_rebuild(fnd_gfx_window* window) {
         return fnd_gfx_status_err_not_ready;   // minimized, retried on next acquire
     }
 
-    if (caps.minImageCount > WINDOW_MAX_IMAGES) return fnd_gfx_status_err_unsupported;
+    if (caps.minImageCount > WINDOW_MAX_IMAGES) {
+        vkDestroySwapchainKHR(device, old, NULL);
+        return fnd_gfx_status_err_unsupported;
+    }
     uint32_t images = max_u32(window->desired_images, caps.minImageCount);
     if (caps.maxImageCount) images = min_u32(images, caps.maxImageCount);
     images = min_u32(images, WINDOW_MAX_IMAGES);

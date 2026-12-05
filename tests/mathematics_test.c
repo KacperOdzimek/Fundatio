@@ -1,6 +1,6 @@
 /*
 Test for linear_algebra.h and camera.h: algebraic identities, Vulkan clip space and camera invariants.
-Run: gcc -std=c99 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/mathematics_test.c -o mathematics_test -lm && ./mathematics_test
+Run: gcc -std=c11 -Wall -Wextra -Wpedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude tests/mathematics_test.c -o mathematics_test -lm && ./mathematics_test
 */
 
 #include "fundatio/mathematics/camera.h"
